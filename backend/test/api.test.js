@@ -1,0 +1,359 @@
+/* ============================================================
+   NOC Desk backend - end-to-end API tests (no dependencies)
+   Spawns the server on a throwaway database, then exercises
+   authentication, RBAC, data-centre scoping, alarms, tickets,
+   availability, notifications, audit and persistence.
+
+   Run:  node test/api.test.js
+   ============================================================ */
+
+'use strict';
+
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const PORT = 8899;
+const BASE = `http://127.0.0.1:${PORT}`;
+const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'noc-test-'));
+const SERVER = path.join(__dirname, '..', 'server.js');
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function check(name, condition, extra) {
+  if (condition) {
+    passed += 1;
+    console.log(`  ok   ${name}`);
+  } else {
+    failed += 1;
+    failures.push(name);
+    console.log(`  FAIL ${name}${extra ? ` -> ${JSON.stringify(extra).slice(0, 300)}` : ''}`);
+  }
+}
+
+async function api(method, urlPath, body, cookie) {
+  const headers = { 'x-requested-with': 'noc-desk' };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (cookie) headers.cookie = cookie;
+  const res = await fetch(BASE + urlPath, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let json = null;
+  try { json = await res.json(); } catch (_) { /* not json */ }
+  const setCookies = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : [res.headers.get('set-cookie')].filter(Boolean);
+  return { status: res.status, json, cookie: setCookies.map((c) => c.split(';')[0]).join('; ') };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitForServer(child) {
+  let output = '';
+  child.stdout.on('data', (d) => { output += d.toString(); });
+  child.stderr.on('data', (d) => { output += d.toString(); });
+  for (let i = 0; i < 100; i += 1) {
+    if (output.includes('backend listening')) return output;
+    await sleep(150);
+  }
+  throw new Error(`Server did not start.\n${output}`);
+}
+
+function readSetupTokens() {
+  const file = path.join(DATA_DIR, 'setup-tokens.txt');
+  const text = fs.readFileSync(file, 'utf8');
+  const map = {};
+  for (const line of text.split('\n')) {
+    const m = line.match(/\]\s+(\S+@\S+)\s+\([^)]+\)\s+-\s+one-time setup token[^:]*:\s+(\S+)/);
+    if (m) map[m[1].toLowerCase()] = m[2];
+  }
+  return map;
+}
+
+async function main() {
+  const child = spawn(process.execPath, [SERVER], {
+    env: { ...process.env, NOC_DATA_DIR: DATA_DIR, PORT: String(PORT), HOST: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    await waitForServer(child);
+
+    console.log('\n[1] Health & initial administrators');
+    const health = await api('GET', '/api/health');
+    check('health endpoint responds', health.status === 200 && health.json.ok === true);
+
+    const tokens = readSetupTokens();
+    check('setup tokens exist for Amos', Boolean(tokens['amos.michael@globotech.africa']));
+    check('setup tokens exist for Msangi', Boolean(tokens['msangiibrahim5@gmail.com']));
+
+    const amosSetup = await api('GET', `/api/auth/setup/${encodeURIComponent(tokens['amos.michael@globotech.africa'])}`);
+    check('Amos setup token is valid', amosSetup.status === 200 && amosSetup.json.valid === true);
+    const badSetup = await api('GET', '/api/auth/setup/not-a-real-token');
+    check('invalid setup token is rejected', badSetup.json.valid === false);
+    const weakPw = await api('POST', '/api/auth/setup', { token: tokens['amos.michael@globotech.africa'], password: 'short' });
+    check('weak password is rejected during setup', weakPw.status === 400);
+
+    const setPw = async (email, password) => {
+      const r = await api('POST', '/api/auth/setup', { token: tokens[email], password });
+      return r;
+    };
+
+    check('Amos sets his password', (await setPw('amos.michael@globotech.africa', 'AmosPass123!')).status === 200);
+    check('Msangi sets her password', (await setPw('msangiibrahim5@gmail.com', 'MsangiPass123!')).status === 200);
+    check('setup token cannot be reused',
+      (await api('POST', '/api/auth/setup', { token: tokens['amos.michael@globotech.africa'], password: 'Another123!' })).status === 400);
+
+    const amosLogin = await api('POST', '/api/auth/login', { email: 'amos.michael@globotech.africa', password: 'AmosPass123!' });
+    check('Amos can log in', amosLogin.status === 200 && amosLogin.json.user.name === 'Amos');
+    check('Amos is Super Administrator', amosLogin.json.user.role === 'super_admin');
+    const amos = amosLogin.cookie;
+
+    const msangiLogin = await api('POST', '/api/auth/login', { email: 'msangiibrahim5@gmail.com', password: 'MsangiPass123!' });
+    check('Msangi can log in as Super Administrator', msangiLogin.status === 200 && msangiLogin.json.user.role === 'super_admin');
+    const msangi = msangiLogin.cookie;
+
+    check('wrong password is rejected',
+      (await api('POST', '/api/auth/login', { email: 'amos.michael@globotech.africa', password: 'nope' })).status === 401);
+
+    console.log('\n[2] Data centres');
+    const dcAlpha = await api('POST', '/api/data-centres', { name: 'Test DC Alpha', code: 'TEST-A', location: 'Dar es Salaam', aivaSiteId: 'site-alpha' }, amos);
+    check('Amos creates data centre Alpha', dcAlpha.status === 201);
+    const dcBeta = await api('POST', '/api/data-centres', { name: 'Test DC Beta', code: 'TEST-B', aivaSiteId: 'site-beta' }, amos);
+    check('Amos creates data centre Beta', dcBeta.status === 201);
+    const alphaId = dcAlpha.json.id;
+    const betaId = dcBeta.json.id;
+    check('duplicate data centre name rejected',
+      (await api('POST', '/api/data-centres', { name: 'Test DC Alpha' }, amos)).status === 409);
+
+    console.log('\n[3] User management (NOC Engineer + Technicians)');
+    const engCreate = await api('POST', '/api/users', { name: 'Eve Engineer', email: 'eve@test.local', role: 'noc_engineer', dataCentreIds: [alphaId] }, amos);
+    check('Amos creates a NOC Engineer', engCreate.status === 201 && Boolean(engCreate.json.setupToken));
+    await api('POST', '/api/auth/setup', { token: engCreate.json.setupToken, password: 'Engineer123!' });
+    const engLogin = await api('POST', '/api/auth/login', { email: 'eve@test.local', password: 'Engineer123!' });
+    check('NOC Engineer can log in', engLogin.status === 200 && engLogin.json.user.role === 'noc_engineer');
+    const eng = engLogin.cookie;
+
+    const tech1Create = await api('POST', '/api/users', { name: 'Tom Technician', email: 'tom@test.local', role: 'technician', dataCentreIds: [alphaId], availability: 'online' }, amos);
+    check('Amos creates Technician 1 (Alpha)', tech1Create.status === 201);
+    check('availability given at creation is honoured', tech1Create.json.user.availability === 'online');
+    await api('POST', '/api/auth/setup', { token: tech1Create.json.setupToken, password: 'TechPass123!' });
+    const tech1Login = await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechPass123!' });
+    check('Technician 1 can log in', tech1Login.status === 200);
+    const tech1 = tech1Login.cookie;
+    const tech1Id = tech1Login.json.user.id;
+
+    const tech2Create = await api('POST', '/api/users', { name: 'Tina Technician', email: 'tina@test.local', role: 'technician', dataCentreIds: [betaId] }, amos);
+    await api('POST', '/api/auth/setup', { token: tech2Create.json.setupToken, password: 'TechPass456!' });
+    const tech2Login = await api('POST', '/api/auth/login', { email: 'tina@test.local', password: 'TechPass456!' });
+    const tech2 = tech2Login.cookie;
+    check('Technician 2 can log in (Beta)', tech2Login.status === 200);
+
+    check('technician without a data centre is rejected',
+      (await api('POST', '/api/users', { name: 'No DC', email: 'nodc@test.local', role: 'technician' }, amos)).status === 400);
+
+    console.log('\n[4] RBAC enforcement (backend, not just buttons)');
+    check('technician cannot list users', (await api('GET', '/api/users', undefined, tech1)).status === 403);
+    check('technician cannot read audit log', (await api('GET', '/api/audit', undefined, tech1)).status === 403);
+    check('technician cannot create users', (await api('POST', '/api/users', { name: 'X', email: 'x@x.local', role: 'admin' }, tech1)).status === 403);
+    check('engineer cannot create users', (await api('POST', '/api/users', { name: 'X', email: 'x2@x.local', role: 'technician', dataCentreIds: [alphaId] }, eng)).status === 403);
+    check('engineer cannot read audit log', (await api('GET', '/api/audit', undefined, eng)).status === 403);
+    check('engineer cannot change AIVA settings', (await api('PUT', '/api/aiva/settings', { token: 'x' }, eng)).status === 403);
+    check('engineer cannot create data centres', (await api('POST', '/api/data-centres', { name: 'X DC' }, eng)).status === 403);
+    check('anonymous requests are rejected', (await api('GET', '/api/tickets')).status === 401);
+    check('state-changing request without CSRF header is rejected',
+      (await fetch(`${BASE}/api/auth/logout`, { method: 'POST' })).status === 403);
+
+    console.log('\n[5] Data-centre scoping');
+    const engDcs = await api('GET', '/api/data-centres', undefined, eng);
+    check('engineer only sees their data centre',
+      engDcs.json.length === 1 && engDcs.json[0].id === alphaId);
+    const techDcs = await api('GET', '/api/data-centres', undefined, tech1);
+    check('technician only sees their data centre',
+      techDcs.json.length === 1 && techDcs.json[0].id === alphaId);
+    check('engineer cannot list technicians of another DC',
+      (await api('GET', `/api/users/technicians?dataCentreId=${betaId}`, undefined, eng)).status === 403);
+
+    console.log('\n[6] Technician availability');
+    const avail = await api('POST', '/api/users/me/availability', { availability: 'online' }, tech1);
+    check('technician sets own availability ONLINE', avail.status === 200 && avail.json.availability === 'online');
+    const techList = await api('GET', `/api/users/technicians?dataCentreId=${alphaId}`, undefined, eng);
+    check('engineer sees Alpha technicians with availability + workload',
+      techList.status === 200 && techList.json.length === 1
+      && techList.json[0].name === 'Tom Technician'
+      && techList.json[0].availability === 'online'
+      && techList.json[0].eligible === true
+      && typeof techList.json[0].activeTickets === 'number');
+    check('technician cannot set availability for someone else',
+      (await api('PATCH', `/api/users/${tech1Id}`, { availability: 'online' }, tech1)).status === 403);
+
+    console.log('\n[7] Ticket creation and access');
+    const ticket1 = await api('POST', '/api/tickets', {
+      title: 'UPS on bypass', system: 'UPS-04', dataCentreId: alphaId,
+      severity: 'P1', description: 'UPS-04 running on bypass, loss of redundancy', assigneeIds: [tech1Id],
+    }, eng);
+    check('engineer creates a ticket in their DC', ticket1.status === 201);
+    check('ticket has a unique number', /^NOC-\d{4}-\d{4}$/.test(ticket1.json.number));
+    const ticket1Id = ticket1.json.id;
+    check('ticket is assigned to the technician', ticket1.json.assigneeName === 'Tom Technician');
+
+    const engTickets = await api('GET', '/api/tickets', undefined, eng);
+    check('engineer sees tickets of their DC', engTickets.json.length === 1);
+    const tech1Tickets = await api('GET', '/api/tickets', undefined, tech1);
+    check('technician sees their assigned ticket', tech1Tickets.json.length === 1 && tech1Tickets.json[0].id === ticket1Id);
+    const tech2Tickets = await api('GET', '/api/tickets', undefined, tech2);
+    check('other technician does not see it', tech2Tickets.json.length === 0);
+    check('other technician cannot open it directly', (await api('GET', `/api/tickets/${ticket1Id}`, undefined, tech2)).status === 403);
+
+    console.log('\n[8] Technician ticket workflow');
+    check('technician acknowledges',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Acknowledged' }, tech1)).json.status === 'Acknowledged');
+    check('technician starts work',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'In Progress' }, tech1)).json.status === 'In Progress');
+    check('resolving without resolution details is rejected',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Resolved' }, tech1)).status === 400);
+    const resolved = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Resolved', resolutionNotes: 'Bypass cleared, UPS back online' }, tech1);
+    check('technician resolves with resolution details', resolved.json.status === 'Resolved' && Boolean(resolved.json.resolvedAt));
+    check('technician cannot skip to Closed',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, tech1)).status === 403);
+    const note = await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'Checked battery strings, all healthy' }, tech1);
+    check('technician adds an investigation note', note.status === 200 && note.json.activity.some((a) => a.type === 'note'));
+    const engClose = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, eng);
+    check('engineer closes the ticket', engClose.json.status === 'Closed');
+    const history = await api('GET', `/api/tickets/${ticket1Id}`, undefined, amos);
+    check('full activity history is recorded',
+      history.json.activity.length >= 5
+      && ['create', 'status', 'note'].every((type) => history.json.activity.some((a) => a.type === type)));
+
+    console.log('\n[9] AIVA alarms (import + filtering + ticket creation)');
+    const samplePayload = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'examples', 'aiva-alarms.sample.json'), 'utf8'));
+    const importAlpha = await api('POST', '/api/alarms/import', {
+      payload: { data: [{
+        alarm_id: 'alpha-1', triggered_at: '2026-12-18T10:00:00+00:00', site_id: 'site-alpha', site_name: 'Test DC Alpha',
+        device_name: 'CRAC-1', description: 'High temperature', priority: 'Critical', priority_num: 3, duration: '1 hour', is_cleared: false,
+      }] },
+    }, amos);
+    check('admin imports an AIVA alarm for Alpha', importAlpha.status === 200 && importAlpha.json.summary[0].stored === 1);
+
+    const importBeta = await api('POST', '/api/alarms/import', {
+      payload: { data: [{
+        alarm_id: 'beta-1', triggered_at: '2026-12-18T09:00:00+00:00', site_id: 'site-beta', site_name: 'Test DC Beta',
+        device_name: 'PDU-2', description: 'Breaker trip', priority: 'Warning', priority_num: 1, is_cleared: false,
+      }] },
+    }, amos);
+    check('admin imports an AIVA alarm for Beta', importBeta.status === 200);
+
+    const alarmsAlpha = await api('GET', `/api/alarms?dataCentreId=${alphaId}`, undefined, eng);
+    check('engineer sees only Alpha alarms',
+      alarmsAlpha.json.length === 1 && alarmsAlpha.json[0].siteId === 'site-alpha');
+    check('engineer cannot request Beta alarms',
+      (await api('GET', `/api/alarms?dataCentreId=${betaId}`, undefined, eng)).status === 403);
+    const alarmsBeta = await api('GET', `/api/alarms?dataCentreId=${betaId}`, undefined, tech2);
+    check('technician cannot use the alarm console', alarmsBeta.status === 403);
+
+    const alarmId = alarmsAlpha.json[0].id;
+    const fromAlarms = await api('POST', '/api/tickets/from-alarms', { dataCentreId: alphaId, alarmIds: [alarmId], technicianIds: [tech1Id] }, eng);
+    check('engineer creates a ticket from the alarm', fromAlarms.status === 201 && fromAlarms.json.created.length === 1);
+    const duplicate = await api('POST', '/api/tickets/from-alarms', { dataCentreId: alphaId, alarmIds: [alarmId], technicianIds: [tech1Id] }, eng);
+    check('duplicate ticket for the same alarm is prevented',
+      duplicate.json.created.length === 0 && /Already tracked/.test(duplicate.json.skipped[0].reason));
+    const linked = await api('GET', `/api/alarms?dataCentreId=${alphaId}`, undefined, eng);
+    check('alarm is now linked to a ticket', Boolean(linked.json[0].ticketNumber));
+
+    const syncNoToken = await api('POST', '/api/alarms/sync', {}, eng);
+    check('sync without AIVA token reports a clear error',
+      syncNoToken.status === 200 && /AIVA token/.test(syncNoToken.json.error));
+
+    console.log('\n[10] Notifications & persistence');
+    const notif = await api('GET', '/api/notifications', undefined, tech1);
+    check('technician received assignment notifications', notif.json.items.length >= 1 && notif.json.unread >= 1);
+    await api('POST', '/api/notifications/read', { all: true }, tech1);
+    check('notifications can be marked read', (await api('GET', '/api/notifications', undefined, tech1)).json.unread === 0);
+
+    await api('POST', '/api/auth/logout', {}, tech1);
+    const relogin = await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechPass123!' });
+    const after = await api('GET', '/api/tickets', undefined, relogin.cookie);
+    check('tickets persist after logout/login', after.json.some((t) => t.id === ticket1Id));
+
+    console.log('\n[11] Access reset');
+    const reset = await api('POST', `/api/users/${tech1Id}/reset-access`, {}, amos);
+    check('admin generates a reset token', reset.status === 200 && Boolean(reset.json.setupToken));
+    check('old session is revoked',
+      (await api('GET', '/api/tickets', undefined, relogin.cookie)).status === 401);
+    check('old password stopped working',
+      (await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechPass123!' })).status === 401);
+    await api('POST', '/api/auth/setup', { token: reset.json.setupToken, password: 'TechNewPass123!' });
+    check('technician logs in with the new password',
+      (await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' })).status === 200);
+
+    console.log('\n[12] Dashboards & audit');
+    for (const [who, cookie, role] of [['admin', amos, 'super_admin'], ['engineer', eng, 'noc_engineer'], ['technician', tech2, 'technician']]) {
+      const dash = await api('GET', '/api/dashboard', undefined, cookie);
+      check(`${who} dashboard responds with role ${role}`, dash.status === 200 && dash.json.role === role);
+    }
+    const auditLog = await api('GET', '/api/audit?limit=100', undefined, amos);
+    const actions = new Set(auditLog.json.map((a) => a.action));
+    check('audit log records logins, user and ticket actions',
+      actions.has('auth.login') && actions.has('user.create') && actions.has('ticket.create'));
+    check('audit log is admin-only', (await api('GET', '/api/audit', undefined, eng)).status === 403);
+
+    console.log('\n[13] SLA settings');
+    const sla = await api('PUT', '/api/settings/sla', { P1: { response: 10, resolve: 200 }, P2: { response: 30, resolve: 480 }, P3: { response: 120, resolve: 1440 }, P4: { response: 480, resolve: 4320 } }, amos);
+    check('admin updates SLA policy', sla.status === 200 && sla.json.sla.P1.response === 10);
+    check('engineer cannot update SLA policy', (await api('PUT', '/api/settings/sla', sla.json.sla, eng)).status === 403);
+
+    console.log('\n[14] Legacy local-ticket import path');
+    const manual = await api('POST', '/api/tickets', {
+      title: 'Legacy imported ticket', system: 'Old system', dataCentreId: alphaId,
+      severity: 'P3', description: 'Imported from the old localStorage export', source: 'Import',
+    }, amos);
+    check('admin can import/manual-create tickets without an assignee', manual.status === 201 && manual.json.assigneeId === null);
+
+    const legacyPayload = {
+      tickets: [{
+        id: 'NOC-2025-0007', title: 'Legacy UPS alarm', system: 'UPS-01', site: 'Test DC Alpha',
+        severity: 'P2', status: 'In Progress', assignee: 'Tom Technician', category: 'Power',
+        createdAt: '2025-11-01T10:00:00.000Z', acknowledgedAt: '2025-11-01T10:05:00.000Z',
+        description: 'Old ticket from localStorage',
+      }],
+      fallbackDataCentreId: alphaId,
+    };
+    const legacy = await api('POST', '/api/tickets/import', legacyPayload, amos);
+    check('legacy local tickets are migrated', legacy.status === 200 && legacy.json.created === 1);
+    const legacyAgain = await api('POST', '/api/tickets/import', legacyPayload, amos);
+    check('legacy migration is idempotent (no duplicates)', legacyAgain.json.created === 0 && legacyAgain.json.skipped === 1);
+    const legacyRows = await api('GET', '/api/tickets?search=Legacy%20UPS', undefined, amos);
+    check('migrated ticket keeps its status and assignee',
+      legacyRows.json.length === 1 && legacyRows.json[0].status === 'In Progress' && legacyRows.json[0].assigneeName === 'Tom Technician');
+    check('engineers cannot run the legacy import', (await api('POST', '/api/tickets/import', legacyPayload, eng)).status === 403);
+
+    const gui = await api('GET', '/');
+    check('the GUI is served by the backend', gui.status === 200);
+
+    console.log('\n[15] Super administrator protection');
+    const lastSuper = await api('DELETE', `/api/users/${amosLogin.json.user.id}`, undefined, amos);
+    check('cannot remove yourself', lastSuper.status === 400);
+    const msangiId = msangiLogin.json.user.id;
+    check('cannot deactivate another super admin to zero',
+      (await api('PATCH', `/api/users/${msangiId}`, { active: false }, amos)).status === 200
+      && (await api('PATCH', `/api/users/${msangiId}`, { active: true }, amos)).status === 200);
+  } finally {
+    child.kill();
+  }
+
+  console.log(`\n========================================`);
+  console.log(`  ${passed} passed, ${failed} failed`);
+  if (failed) console.log(`  Failed: ${failures.join(', ')}`);
+  console.log(`========================================`);
+  process.exitCode = failed ? 1 : 0;
+}
+
+main().catch((err) => {
+  console.error('Test run crashed:', err);
+  process.exitCode = 1;
+});

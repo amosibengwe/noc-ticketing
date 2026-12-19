@@ -1,0 +1,16 @@
+{
+  "name": "noc-desk-server",
+  "version": "3.0.0",
+  "private": true,
+  "description": "NOC Desk - centralized multi-user NOC ticketing backend (Express + SQLite)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

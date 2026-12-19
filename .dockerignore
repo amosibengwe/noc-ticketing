@@ -5,3 +5,6 @@ examples
 *.md
 .gitignore
 docker-compose.yml
+backend/node_modules
+backend/data
+backend/test

@@ -1,0 +1,186 @@
+/* ============================================================
+   NOC Desk backend - authentication, sessions and RBAC
+   ============================================================ */
+
+'use strict';
+
+const crypto = require('node:crypto');
+const { db, now, hashToken, verifyPassword } = require('./db');
+
+const SESSION_COOKIE = 'noc_session';
+const SESSION_DAYS = 7;
+const ADMIN_ROLES = ['admin', 'super_admin'];
+
+/* ---------- sessions ---------- */
+
+function createSession(user, req) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const expires = new Date(Date.now() + SESSION_DAYS * 24 * 3600 * 1000).toISOString();
+  db.prepare(
+    `INSERT INTO sessions (id, user_id, created_at, expires_at, ip, user_agent)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(hashToken(token), user.id, now(), expires, req.ip || '', String(req.headers['user-agent'] || '').slice(0, 300));
+  return { token, expires };
+}
+
+function cookieOptions(req) {
+  const secure = req.secure || String(req.headers['x-forwarded-proto'] || '') === 'https';
+  return `Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 24 * 3600}${secure ? '; Secure' : ''}`;
+}
+
+function parseCookies(header) {
+  const out = {};
+  String(header || '').split(';').forEach((part) => {
+    const idx = part.indexOf('=');
+    if (idx > -1) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  });
+  return out;
+}
+
+function sessionUser(req) {
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (!token) return null;
+  const row = db.prepare(
+    `SELECT s.id AS session_id, s.expires_at, u.id, u.name, u.email, u.role, u.active, u.availability
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.id = ?`
+  ).get(hashToken(token));
+  if (!row) return null;
+  if (row.expires_at < now()) {
+    db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
+    return null;
+  }
+  if (!row.active) return null;
+  return row;
+}
+
+function destroySession(req) {
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (token) db.prepare('DELETE FROM sessions WHERE id = ?').run(hashToken(token));
+}
+
+/* ---------- rate limiting (in-memory, per IP + email) ---------- */
+
+const attempts = new Map();
+const WINDOW_MS = 15 * 60 * 1000;
+const MAX_ATTEMPTS = 10;
+
+function rateLimitKey(req, email) {
+  return `${req.ip || 'unknown'}|${String(email || '').toLowerCase()}`;
+}
+
+function isRateLimited(req, email) {
+  const entry = attempts.get(rateLimitKey(req, email));
+  if (!entry) return false;
+  if (Date.now() - entry.first > WINDOW_MS) {
+    attempts.delete(rateLimitKey(req, email));
+    return false;
+  }
+  return entry.count >= MAX_ATTEMPTS;
+}
+
+function recordFailure(req, email) {
+  const key = rateLimitKey(req, email);
+  const entry = attempts.get(key);
+  if (!entry || Date.now() - entry.first > WINDOW_MS) attempts.set(key, { first: Date.now(), count: 1 });
+  else entry.count += 1;
+}
+
+function clearFailures(req, email) {
+  attempts.delete(rateLimitKey(req, email));
+}
+
+/* ---------- express middleware ---------- */
+
+function attachUser(req, _res, next) {
+  req.user = sessionUser(req);
+  next();
+}
+
+function requireAuth(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Authentication required' });
+  next();
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!req.user) return res.status(401).json({ error: 'Authentication required' });
+    const flat = roles.flat();
+    if (!flat.includes(req.user.role)) {
+      return res.status(403).json({ error: 'You do not have permission to do that' });
+    }
+    next();
+  };
+}
+
+const isAdmin = (user) => Boolean(user && ADMIN_ROLES.includes(user.role));
+
+/* ---------- data-centre scoping ---------- */
+
+function userDataCentreIds(userId) {
+  return db.prepare('SELECT data_centre_id FROM user_data_centres WHERE user_id = ?')
+    .all(userId).map((r) => r.data_centre_id);
+}
+
+function accessibleDataCentreIds(user) {
+  if (isAdmin(user)) {
+    return db.prepare('SELECT id FROM data_centres').all().map((r) => r.id);
+  }
+  return userDataCentreIds(user.id);
+}
+
+function canAccessDataCentre(user, dcId) {
+  if (!user) return false;
+  if (isAdmin(user)) return true;
+  return userDataCentreIds(user.id).includes(dcId);
+}
+
+function canSeeTicket(user, ticket) {
+  if (!user) return false;
+  if (isAdmin(user)) return true;
+  if (user.role === 'noc_engineer') return canAccessDataCentre(user, ticket.data_centre_id);
+  if (user.role === 'technician') return ticket.assignee_id === user.id;
+  return false;
+}
+
+function canWorkOnTicket(user, ticket) {
+  if (!user) return false;
+  if (isAdmin(user)) return true;
+  if (user.role === 'noc_engineer') return canAccessDataCentre(user, ticket.data_centre_id);
+  if (user.role === 'technician') return ticket.assignee_id === user.id;
+  return false;
+}
+
+/* ---------- password policy ---------- */
+
+function validatePassword(password) {
+  if (typeof password !== 'string' || password.length < 10) {
+    return 'Password must be at least 10 characters long';
+  }
+  if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
+    return 'Password must contain letters and at least one number';
+  }
+  return null;
+}
+
+module.exports = {
+  SESSION_COOKIE,
+  ADMIN_ROLES,
+  createSession,
+  cookieOptions,
+  sessionUser,
+  destroySession,
+  attachUser,
+  requireAuth,
+  requireRole,
+  isAdmin,
+  accessibleDataCentreIds,
+  canAccessDataCentre,
+  canSeeTicket,
+  canWorkOnTicket,
+  validatePassword,
+  verifyPassword,
+  isRateLimited,
+  recordFailure,
+  clearFailures,
+};

@@ -1,0 +1,1270 @@
+/* ============================================================
+   NOC Desk backend - REST API + static GUI server
+   Centralized multi-user NOC ticketing with RBAC, audit log,
+   data-centre scoping and the AIVA integration.
+   ============================================================ */
+
+'use strict';
+
+const path = require('node:path');
+const express = require('express');
+const {
+  db, now, newId, tx, audit, getSetting, setSetting,
+  hashPassword, verifyPassword, createSetupToken, hashToken,
+} = require('./db');
+const {
+  createSession, cookieOptions, destroySession, attachUser, requireAuth, requireRole,
+  isAdmin, ADMIN_ROLES, accessibleDataCentreIds, canAccessDataCentre, canSeeTicket,
+  canWorkOnTicket, validatePassword, isRateLimited, recordFailure, clearFailures,
+} = require('./auth');
+const aiva = require('./aiva');
+
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '127.0.0.1';
+const ROOT = path.join(__dirname, '..');
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '2mb' }));
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+  );
+  next();
+});
+
+app.use(attachUser);
+
+// CSRF: state-changing requests must carry the app header (cannot be sent
+// cross-origin without a CORS preflight, which this server never allows).
+app.use((req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    if (req.headers['x-requested-with'] !== 'noc-desk') {
+      return res.status(403).json({ error: 'Missing CSRF header' });
+    }
+  }
+  next();
+});
+
+const asyncH = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const USER_ROLES = ['super_admin', 'admin', 'noc_engineer', 'technician'];
+const STATUSES = ['New', 'Acknowledged', 'In Progress', 'Resolved', 'Closed'];
+
+/* ============================================================
+   serializers
+   ============================================================ */
+
+function dcRow(row) {
+  return {
+    id: row.id,
+    code: row.code,
+    name: row.name,
+    location: row.location || '',
+    description: row.description || '',
+    status: row.status,
+    aivaSiteId: row.aiva_site_id || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function userRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    role: row.role,
+    active: Boolean(row.active),
+    availability: row.availability,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastLoginAt: row.last_login_at,
+    mustSetup: !row.password_hash,
+    dataCentreIds: db.prepare('SELECT data_centre_id FROM user_data_centres WHERE user_id = ?')
+      .all(row.id).map((r) => r.data_centre_id),
+  };
+}
+
+function actorRef(user) {
+  return { id: user.id, name: user.name };
+}
+
+function addActivity(ticketId, actor, type, text, message) {
+  db.prepare(
+    `INSERT INTO ticket_activity (ticket_id, actor_id, actor_name, type, text, message, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(ticketId, actor ? actor.id : null, actor ? actor.name : 'system', type, text, message || null, now());
+}
+
+function notify(userIds, ticketId, type, title, body) {
+  const stmt = db.prepare(
+    `INSERT INTO notifications (user_id, ticket_id, type, title, body, read_at, created_at)
+     VALUES (?, ?, ?, ?, ?, NULL, ?)`
+  );
+  for (const userId of [...new Set(userIds.filter(Boolean))]) {
+    stmt.run(userId, ticketId == null ? null : ticketId, type, title, body || null, now());
+  }
+}
+
+function assigneesOf(ticketId) {
+  return db.prepare(
+    `SELECT u.id, u.name, u.email, u.availability, u.role
+     FROM ticket_assignees ta JOIN users u ON u.id = ta.user_id
+     WHERE ta.ticket_id = ? ORDER BY u.name`
+  ).all(ticketId);
+}
+
+function setAssignees(ticketId, userIds) {
+  db.prepare('DELETE FROM ticket_assignees WHERE ticket_id = ?').run(ticketId);
+  const ins = db.prepare('INSERT OR IGNORE INTO ticket_assignees (ticket_id, user_id) VALUES (?, ?)');
+  for (const id of [...new Set(userIds)]) ins.run(ticketId, id);
+  db.prepare('UPDATE tickets SET assignee_id = ? WHERE id = ?').run(userIds[0] || null, ticketId);
+}
+
+function ticketPublic(row, { withActivity = false } = {}) {
+  const t = {
+    id: row.id,
+    number: row.number,
+    title: row.title,
+    description: row.description,
+    system: row.system,
+    category: row.category,
+    location: row.location,
+    impact: row.impact,
+    severity: row.severity,
+    status: row.status,
+    source: row.source,
+    team: row.team,
+    dataCentreId: row.data_centre_id,
+    dataCentreName: row.data_centre_name || null,
+    dataCentreCode: row.data_centre_code || null,
+    createdBy: row.created_by,
+    createdByName: row.created_by_name || null,
+    assigneeId: row.assignee_id,
+    assigneeName: row.assignee_name || null,
+    aivaAlarmId: row.aiva_alarm_id || null,
+    detectedAt: row.detected_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    acknowledgedAt: row.acknowledged_at,
+    resolvedAt: row.resolved_at,
+    closedAt: row.closed_at,
+    resolutionNotes: row.resolution_notes || '',
+    assignees: assigneesOf(row.id),
+  };
+  if (withActivity) {
+    t.activity = db.prepare('SELECT * FROM ticket_activity WHERE ticket_id = ? ORDER BY id').all(row.id)
+      .map((a) => ({ id: a.id, actorId: a.actor_id, actor: a.actor_name, type: a.type, text: a.text, message: a.message, ts: a.created_at }));
+  }
+  return t;
+}
+
+const TICKET_SELECT = `
+  SELECT t.*, dc.name AS data_centre_name, dc.code AS data_centre_code,
+         cu.name AS created_by_name, au.name AS assignee_name
+  FROM tickets t
+  LEFT JOIN data_centres dc ON dc.id = t.data_centre_id
+  LEFT JOIN users cu ON cu.id = t.created_by
+  LEFT JOIN users au ON au.id = t.assignee_id
+`;
+
+function getTicketRow(id) {
+  return db.prepare(`${TICKET_SELECT} WHERE t.id = ?`).get(id);
+}
+
+function nextTicketNumber() {
+  const prefix = `NOC-${new Date().getFullYear()}-`;
+  const row = db.prepare('SELECT number FROM tickets WHERE number LIKE ? ORDER BY number DESC LIMIT 1').get(`${prefix}%`);
+  const seq = row ? Number(row.number.slice(prefix.length)) + 1 : 1;
+  return `${prefix}${String(seq).padStart(4, '0')}`;
+}
+
+function ticketScopeClause(user, alias = 't') {
+  if (isAdmin(user)) return { sql: '1=1', params: [] };
+  if (user.role === 'noc_engineer') {
+    const ids = accessibleDataCentreIds(user);
+    if (!ids.length) return { sql: '1=0', params: [] };
+    return { sql: `${alias}.data_centre_id IN (${ids.map(() => '?').join(',')})`, params: ids };
+  }
+  return { sql: `${alias}.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = ${alias}.id AND ta.user_id = ?)`, params: [user.id, user.id] };
+}
+
+function mePayload(user) {
+  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  const centres = db.prepare('SELECT * FROM data_centres ORDER BY name').all()
+    .filter((dc) => isAdmin(user) || accessibleDataCentreIds(user).includes(dc.id))
+    .map(dcRow);
+  const unread = db.prepare('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL').get(user.id).c;
+  return {
+    user: userRow(row),
+    dataCentres: centres,
+    permissions: {
+      isAdmin: isAdmin(user),
+      isSuperAdmin: user.role === 'super_admin',
+      isEngineer: user.role === 'noc_engineer' || isAdmin(user),
+      isTechnician: user.role === 'technician',
+      canManageUsers: isAdmin(user),
+      canManageDataCentres: isAdmin(user),
+      canManageAiva: isAdmin(user),
+      canViewAudit: isAdmin(user),
+    },
+    unreadNotifications: unread,
+  };
+}
+
+function clientIp(req) {
+  return req.ip || '';
+}
+
+/* ============================================================
+   auth
+   ============================================================ */
+
+app.post('/api/auth/login', (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) return res.status(400).json({ error: 'Email and password are required' });
+  if (isRateLimited(req, email)) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email).trim());
+  if (!user || !user.password_hash || !verifyPassword(password, user.password_hash)) {
+    recordFailure(req, email);
+    return res.status(401).json({ error: 'Invalid email or password' });
+  }
+  if (!user.active) return res.status(403).json({ error: 'This account is deactivated. Contact an administrator.' });
+
+  clearFailures(req, email);
+  const { token } = createSession(user, req);
+  db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now(), user.id);
+  audit(actorRef(user), 'auth.login', 'user', user.id, null, clientIp(req));
+  res.setHeader('Set-Cookie', `noc_session=${encodeURIComponent(token)}; ${cookieOptions(req)}`);
+  res.json(mePayload(user));
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (req.user) audit(actorRef(req.user), 'auth.logout', 'user', req.user.id, null, clientIp(req));
+  destroySession(req);
+  res.setHeader('Set-Cookie', 'noc_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.json(mePayload(req.user));
+});
+
+app.get('/api/auth/setup/:token', (req, res) => {
+  const row = db.prepare(
+    `SELECT st.*, u.name, u.email FROM setup_tokens st JOIN users u ON u.id = st.user_id
+     WHERE st.token_hash = ? AND st.used_at IS NULL AND st.expires_at > ?`
+  ).get(hashToken(req.params.token), now());
+  if (!row) return res.json({ valid: false });
+  res.json({ valid: true, name: row.name, email: row.email, purpose: row.purpose });
+});
+
+app.post('/api/auth/setup', (req, res) => {
+  const { token, password } = req.body || {};
+  if (!token || !password) return res.status(400).json({ error: 'Token and new password are required' });
+  const policyError = validatePassword(password);
+  if (policyError) return res.status(400).json({ error: policyError });
+
+  const row = db.prepare(
+    `SELECT st.*, u.name, u.email FROM setup_tokens st JOIN users u ON u.id = st.user_id
+     WHERE st.token_hash = ? AND st.used_at IS NULL AND st.expires_at > ?`
+  ).get(hashToken(token), now());
+  if (!row) return res.status(400).json({ error: 'This setup link is invalid or has expired. Ask an administrator for a new one.' });
+
+  tx(() => {
+    db.prepare('UPDATE users SET password_hash = ?, active = 1, updated_at = ? WHERE id = ?')
+      .run(hashPassword(password), now(), row.user_id);
+    db.prepare('UPDATE setup_tokens SET used_at = ? WHERE id = ?').run(now(), row.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.user_id);
+  });
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
+  audit(actorRef(user), 'auth.password.setup', 'user', row.user_id, { purpose: row.purpose }, clientIp(req));
+  res.json({ ok: true, email: row.email });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!verifyPassword(currentPassword || '', row.password_hash)) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+  const policyError = validatePassword(newPassword);
+  if (policyError) return res.status(400).json({ error: policyError });
+
+  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(hashPassword(newPassword), now(), req.user.id);
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?')
+    .run(req.user.id, hashToken((req.headers.cookie || '').match(/noc_session=([^;]+)/)?.[1] || ''));
+  audit(actorRef(req.user), 'auth.password.change', 'user', req.user.id, null, clientIp(req));
+  res.json({ ok: true });
+});
+
+/* ============================================================
+   users (admin)
+   ============================================================ */
+
+app.get('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const { role, dataCentreId, search, active } = req.query;
+  let rows = db.prepare('SELECT * FROM users ORDER BY name').all();
+  if (role) rows = rows.filter((u) => u.role === role);
+  if (active !== undefined && active !== '') rows = rows.filter((u) => Boolean(u.active) === (active === 'true'));
+  if (search) {
+    const q = String(search).toLowerCase();
+    rows = rows.filter((u) => u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q));
+  }
+  let users = rows.map(userRow);
+  if (dataCentreId) users = users.filter((u) => u.dataCentreIds.includes(dataCentreId));
+  res.json(users);
+});
+
+app.get('/api/users/technicians', requireAuth, (req, res) => {
+  const { dataCentreId } = req.query;
+  if (!dataCentreId) return res.status(400).json({ error: 'dataCentreId is required' });
+  if (!canAccessDataCentre(req.user, dataCentreId)) return res.status(403).json({ error: 'No access to that data centre' });
+
+  const rows = db.prepare(
+    `SELECT u.* FROM users u
+     JOIN user_data_centres udc ON udc.user_id = u.id
+     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
+     ORDER BY u.name`
+  ).all(dataCentreId);
+
+  const workload = db.prepare(
+    `SELECT COUNT(*) AS c FROM tickets WHERE assignee_id = ? AND status NOT IN ('Resolved','Closed')`
+  );
+  res.json(rows.map((u) => ({
+    ...userRow(u),
+    activeTickets: workload.get(u.id).c,
+    eligible: u.availability === 'online',
+  })));
+});
+
+app.post('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const { name, email, role = 'technician', dataCentreIds = [] } = req.body || {};
+  if (!name || !email) return res.status(400).json({ error: 'Name and email are required' });
+  if (!USER_ROLES.includes(role)) return res.status(400).json({ error: 'Invalid role' });
+  if ((role === 'admin' || role === 'super_admin') && req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Only a Super Administrator can create administrator accounts' });
+  }
+  const availability = role === 'technician' && ['online', 'offline'].includes(req.body.availability)
+    ? req.body.availability
+    : 'offline';
+  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(String(email).trim())) {
+    return res.status(409).json({ error: 'A user with that email already exists' });
+  }
+  const dcIds = [...new Set(dataCentreIds)];
+  for (const dcId of dcIds) {
+    if (!db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcId)) {
+      return res.status(400).json({ error: `Unknown data centre: ${dcId}` });
+    }
+  }
+  if (role === 'technician' && dcIds.length === 0) {
+    return res.status(400).json({ error: 'A technician must be assigned to at least one data centre' });
+  }
+
+  const result = tx(() => {
+    const id = newId('usr');
+    db.prepare(
+      `INSERT INTO users (id, name, email, password_hash, role, active, availability, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, ?, 1, ?, ?, ?)`
+    ).run(id, String(name).trim(), String(email).trim(), role, availability, now(), now());
+    const insDc = db.prepare('INSERT INTO user_data_centres (user_id, data_centre_id) VALUES (?, ?)');
+    for (const dcId of dcIds) insDc.run(id, dcId);
+    const setup = createSetupToken(id, 'initial', req.user.id);
+    return { id, setup };
+  });
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(result.id);
+  audit(actorRef(req.user), 'user.create', 'user', result.id, { name, email, role, dataCentreIds: dcIds }, clientIp(req));
+  res.status(201).json({
+    user: userRow(user),
+    setupToken: result.setup.token,
+    setupExpiresAt: result.setup.expiresAt,
+    setupLink: `/setup?token=${encodeURIComponent(result.setup.token)}`,
+  });
+});
+
+app.patch('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  if (target.role === 'super_admin' && req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Only a Super Administrator can modify a Super Administrator' });
+  }
+
+  const body = req.body || {};
+  const fields = [];
+  const params = [];
+  const changes = {};
+
+  if (body.name !== undefined) { fields.push('name = ?'); params.push(String(body.name).trim()); changes.name = body.name; }
+  if (body.email !== undefined) {
+    const email = String(body.email).trim();
+    const clash = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email, target.id);
+    if (clash) return res.status(409).json({ error: 'Another user already has that email' });
+    fields.push('email = ?'); params.push(email); changes.email = email;
+  }
+  if (body.role !== undefined) {
+    if (!USER_ROLES.includes(body.role)) return res.status(400).json({ error: 'Invalid role' });
+    if ((body.role === 'admin' || body.role === 'super_admin') && req.user.role !== 'super_admin') {
+      return res.status(403).json({ error: 'Only a Super Administrator can grant administrator roles' });
+    }
+    if (target.id === req.user.id && body.role !== target.role) {
+      return res.status(400).json({ error: 'You cannot change your own role' });
+    }
+    fields.push('role = ?'); params.push(body.role); changes.role = body.role;
+  }
+  if (body.availability !== undefined) {
+    if (!['online', 'offline'].includes(body.availability)) return res.status(400).json({ error: 'Invalid availability' });
+    fields.push('availability = ?'); params.push(body.availability); changes.availability = body.availability;
+  }
+  if (body.active !== undefined) {
+    const active = Boolean(body.active);
+    if (target.id === req.user.id && !active) return res.status(400).json({ error: 'You cannot deactivate your own account' });
+    if (!active && target.role === 'super_admin') {
+      const remaining = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'super_admin' AND active = 1 AND id != ?").get(target.id).c;
+      if (remaining === 0) return res.status(400).json({ error: 'Cannot deactivate the last active Super Administrator' });
+    }
+    fields.push('active = ?'); params.push(active ? 1 : 0); changes.active = active;
+    if (!active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+  }
+
+  let dcIds = null;
+  if (Array.isArray(body.dataCentreIds)) {
+    dcIds = [...new Set(body.dataCentreIds)];
+    for (const dcId of dcIds) {
+      if (!db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcId)) {
+        return res.status(400).json({ error: `Unknown data centre: ${dcId}` });
+      }
+    }
+    const finalRole = body.role !== undefined ? body.role : target.role;
+    if (finalRole === 'technician' && dcIds.length === 0) {
+      return res.status(400).json({ error: 'A technician must be assigned to at least one data centre' });
+    }
+    changes.dataCentreIds = dcIds;
+  }
+
+  tx(() => {
+    if (fields.length) {
+      db.prepare(`UPDATE users SET ${fields.join(', ')}, updated_at = ? WHERE id = ?`).run(...params, now(), target.id);
+    }
+    if (dcIds) {
+      db.prepare('DELETE FROM user_data_centres WHERE user_id = ?').run(target.id);
+      const ins = db.prepare('INSERT INTO user_data_centres (user_id, data_centre_id) VALUES (?, ?)');
+      for (const dcId of dcIds) ins.run(target.id, dcId);
+    }
+  });
+
+  audit(actorRef(req.user), 'user.update', 'user', target.id, changes, clientIp(req));
+  res.json(userRow(db.prepare('SELECT * FROM users WHERE id = ?').get(target.id)));
+});
+
+app.post('/api/users/:id/reset-access', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  if (target.role === 'super_admin' && req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Only a Super Administrator can reset a Super Administrator' });
+  }
+  const setup = createSetupToken(target.id, 'reset', req.user.id);
+  db.prepare('UPDATE users SET password_hash = NULL, updated_at = ? WHERE id = ?').run(now(), target.id);
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+  audit(actorRef(req.user), 'user.reset_access', 'user', target.id, null, clientIp(req));
+  res.json({
+    setupToken: setup.token,
+    setupExpiresAt: setup.expiresAt,
+    setupLink: `/setup?token=${encodeURIComponent(setup.token)}`,
+  });
+});
+
+app.delete('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  if (target.id === req.user.id) return res.status(400).json({ error: 'You cannot remove your own account' });
+  if (target.role === 'super_admin') {
+    if (req.user.role !== 'super_admin') return res.status(403).json({ error: 'Only a Super Administrator can remove a Super Administrator' });
+    const remaining = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'super_admin' AND active = 1 AND id != ?").get(target.id).c;
+    if (remaining === 0) return res.status(400).json({ error: 'Cannot remove the last active Super Administrator' });
+  }
+
+  const referenced =
+    db.prepare('SELECT COUNT(*) AS c FROM tickets WHERE created_by = ? OR assignee_id = ?').get(target.id, target.id).c +
+    db.prepare('SELECT COUNT(*) AS c FROM ticket_activity WHERE actor_id = ?').get(target.id).c +
+    db.prepare('SELECT COUNT(*) AS c FROM ticket_assignees WHERE user_id = ?').get(target.id).c;
+
+  if (referenced > 0) {
+    db.prepare('UPDATE users SET active = 0, updated_at = ? WHERE id = ?').run(now(), target.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+    audit(actorRef(req.user), 'user.deactivate', 'user', target.id, { reason: 'referenced by tickets' }, clientIp(req));
+    return res.json({ ok: true, deactivated: true });
+  }
+
+  db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
+  audit(actorRef(req.user), 'user.delete', 'user', target.id, { email: target.email }, clientIp(req));
+  res.json({ ok: true, deleted: true });
+});
+
+app.post('/api/users/me/availability', requireAuth, (req, res) => {
+  const { availability } = req.body || {};
+  if (!['online', 'offline'].includes(availability)) return res.status(400).json({ error: 'Invalid availability' });
+  if (req.user.role !== 'technician' && !isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Only technicians can change their own availability' });
+  }
+  db.prepare('UPDATE users SET availability = ?, updated_at = ? WHERE id = ?').run(availability, now(), req.user.id);
+  audit(actorRef(req.user), 'user.availability', 'user', req.user.id, { availability }, clientIp(req));
+  res.json({ ok: true, availability });
+});
+
+/* ============================================================
+   data centres
+   ============================================================ */
+
+function dcWithCounts(row, user) {
+  const engineers = db.prepare(
+    `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
+     WHERE udc.data_centre_id = ? AND u.role = 'noc_engineer' AND u.active = 1`
+  ).get(row.id).c;
+  const technicians = db.prepare(
+    `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
+     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1`
+  ).get(row.id).c;
+  const techniciansOnline = db.prepare(
+    `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
+     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.availability = 'online'`
+  ).get(row.id).c;
+  const openTickets = db.prepare(
+    "SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status NOT IN ('Resolved','Closed')"
+  ).get(row.id).c;
+  const activeAlarms = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE data_centre_id = ? AND is_cleared = 0').get(row.id).c;
+  const aivaCfg = aiva.getAivaConfig();
+  const sync = (aivaCfg.lastByDc || {})[row.id] || null;
+  return {
+    ...dcRow(row),
+    engineers,
+    technicians,
+    techniciansOnline,
+    openTickets,
+    activeAlarms,
+    aivaMapped: Boolean(row.aiva_site_id),
+    aivaSync: sync,
+  };
+}
+
+app.get('/api/data-centres', requireAuth, (req, res) => {
+  const rows = db.prepare('SELECT * FROM data_centres ORDER BY name').all();
+  const visible = rows.filter((dc) => isAdmin(req.user) || accessibleDataCentreIds(req.user).includes(dc.id));
+  res.json(visible.map((dc) => dcWithCounts(dc, req.user)));
+});
+
+app.post('/api/data-centres', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const { name, code, location = '', description = '', status = 'active', aivaSiteId = '' } = req.body || {};
+  if (!name) return res.status(400).json({ error: 'Data centre name is required' });
+  if (db.prepare('SELECT 1 FROM data_centres WHERE name = ?').get(String(name).trim())) {
+    return res.status(409).json({ error: 'A data centre with that name already exists' });
+  }
+  let finalCode = String(code || '').trim().toUpperCase();
+  if (!finalCode) {
+    const count = db.prepare('SELECT COUNT(*) AS c FROM data_centres').get().c;
+    finalCode = `DC-${String(count + 1).padStart(3, '0')}`;
+    while (db.prepare('SELECT 1 FROM data_centres WHERE code = ?').get(finalCode)) {
+      finalCode = `DC-${String(Number(finalCode.slice(3)) + 1).padStart(3, '0')}`;
+    }
+  }
+  if (db.prepare('SELECT 1 FROM data_centres WHERE code = ?').get(finalCode)) {
+    return res.status(409).json({ error: 'A data centre with that code already exists' });
+  }
+  const id = newId('dc');
+  db.prepare(
+    `INSERT INTO data_centres (id, code, name, location, description, status, aiva_site_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, finalCode, String(name).trim(), location, description, status === 'inactive' ? 'inactive' : 'active', aivaSiteId, now(), now());
+  audit(actorRef(req.user), 'data_centre.create', 'data_centre', id, { name, code: finalCode }, clientIp(req));
+  res.status(201).json(dcWithCounts(db.prepare('SELECT * FROM data_centres WHERE id = ?').get(id), req.user));
+});
+
+app.patch('/api/data-centres/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const dc = db.prepare('SELECT * FROM data_centres WHERE id = ?').get(req.params.id);
+  if (!dc) return res.status(404).json({ error: 'Data centre not found' });
+  const body = req.body || {};
+  const fields = [];
+  const params = [];
+  const changes = {};
+  for (const [key, column] of [['name', 'name'], ['code', 'code'], ['location', 'location'], ['description', 'description'], ['aivaSiteId', 'aiva_site_id']]) {
+    if (body[key] !== undefined) {
+      let value = body[key];
+      if (key === 'name') value = String(value).trim();
+      if (key === 'code') value = String(value).trim().toUpperCase();
+      if (['name', 'code'].includes(key)) {
+        const clash = db.prepare(`SELECT id FROM data_centres WHERE ${column} = ? AND id != ?`).get(value, dc.id);
+        if (clash) return res.status(409).json({ error: `Another data centre already uses that ${key}` });
+      }
+      fields.push(`${column} = ?`); params.push(value); changes[key] = value;
+    }
+  }
+  if (body.status !== undefined) {
+    if (!['active', 'inactive'].includes(body.status)) return res.status(400).json({ error: 'Invalid status' });
+    fields.push('status = ?'); params.push(body.status); changes.status = body.status;
+  }
+  if (!fields.length) return res.json(dcWithCounts(dc, req.user));
+  db.prepare(`UPDATE data_centres SET ${fields.join(', ')}, updated_at = ? WHERE id = ?`).run(...params, now(), dc.id);
+  audit(actorRef(req.user), 'data_centre.update', 'data_centre', dc.id, changes, clientIp(req));
+  res.json(dcWithCounts(db.prepare('SELECT * FROM data_centres WHERE id = ?').get(dc.id), req.user));
+});
+
+app.delete('/api/data-centres/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const dc = db.prepare('SELECT * FROM data_centres WHERE id = ?').get(req.params.id);
+  if (!dc) return res.status(404).json({ error: 'Data centre not found' });
+  const ticketCount = db.prepare('SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ?').get(dc.id).c;
+  const userCount = db.prepare('SELECT COUNT(*) AS c FROM user_data_centres WHERE data_centre_id = ?').get(dc.id).c;
+  if (ticketCount || userCount) {
+    return res.status(409).json({
+      error: `This data centre still has ${ticketCount} ticket(s) and ${userCount} assigned user(s). Set its status to inactive instead.`,
+    });
+  }
+  db.prepare('DELETE FROM alarms WHERE data_centre_id = ?').run(dc.id);
+  db.prepare('DELETE FROM data_centres WHERE id = ?').run(dc.id);
+  audit(actorRef(req.user), 'data_centre.delete', 'data_centre', dc.id, { name: dc.name }, clientIp(req));
+  res.json({ ok: true });
+});
+
+/* ============================================================
+   tickets
+   ============================================================ */
+
+app.get('/api/tickets', requireAuth, (req, res) => {
+  const { status, severity, dataCentreId, assigneeId, search, limit = 300 } = req.query;
+  const scope = ticketScopeClause(req.user, 't');
+  const where = [scope.sql];
+  const params = [...scope.params];
+
+  if (status) { where.push('t.status = ?'); params.push(status); }
+  if (severity) { where.push('t.severity = ?'); params.push(severity); }
+  if (dataCentreId) { where.push('t.data_centre_id = ?'); params.push(dataCentreId); }
+  if (assigneeId) { where.push(`(t.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = t.id AND ta.user_id = ?))`); params.push(assigneeId, assigneeId); }
+  if (search) {
+    where.push(`(t.number LIKE ? OR t.title LIKE ? OR t.system LIKE ? OR t.location LIKE ? OR t.description LIKE ?)`);
+    const q = `%${search}%`;
+    params.push(q, q, q, q, q);
+  }
+  const rows = db.prepare(`${TICKET_SELECT} WHERE ${where.join(' AND ')} ORDER BY t.created_at DESC LIMIT ?`)
+    .all(...params, Math.min(Number(limit) || 300, 1000));
+  res.json(rows.map((r) => ticketPublic(r)));
+});
+
+app.get('/api/tickets/:id', requireAuth, (req, res) => {
+  const row = getTicketRow(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canSeeTicket(req.user, row)) return res.status(403).json({ error: 'No access to this ticket' });
+  res.json(ticketPublic(row, { withActivity: true }));
+});
+
+function validateAssignees(actor, dcId, userIds) {
+  const ids = [...new Set((userIds || []).filter(Boolean))];
+  const users = ids.map((id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id));
+  if (users.some((u) => !u || !u.active)) return { error: 'One of the selected users does not exist or is inactive' };
+  for (const u of users) {
+    if (u.role === 'technician') {
+      const inDc = db.prepare('SELECT 1 FROM user_data_centres WHERE user_id = ? AND data_centre_id = ?').get(u.id, dcId);
+      if (!inDc && !isAdmin(actor)) return { error: `${u.name} is not assigned to this data centre` };
+    }
+  }
+  return { users };
+}
+
+app.post('/api/tickets', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+  const body = req.body || {};
+  const { title, system, dataCentreId, description = '' } = body;
+  if (!title || !system || !dataCentreId) return res.status(400).json({ error: 'Title, affected system and data centre are required' });
+  if (!canAccessDataCentre(req.user, dataCentreId)) return res.status(403).json({ error: 'No access to that data centre' });
+
+  const severity = ['P1', 'P2', 'P3', 'P4'].includes(body.severity) ? body.severity : 'P3';
+  const assigneeIds = Array.isArray(body.assigneeIds) ? body.assigneeIds : body.assigneeId ? [body.assigneeId] : [];
+  const check = validateAssignees(req.user, dataCentreId, assigneeIds);
+  if (check.error) return res.status(400).json({ error: check.error });
+
+  const id = tx(() => {
+    const number = nextTicketNumber();
+    const result = db.prepare(
+      `INSERT INTO tickets (number, title, description, system, category, location, impact, severity, status, source, team,
+                            data_centre_id, created_by, assignee_id, aiva_alarm_id, detected_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'New', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+    ).run(
+      number, String(title).trim(), String(description), String(system).trim(),
+      body.category || 'Other', body.location || '', body.impact || '',
+      severity, body.source || 'Manual', body.team || 'NOC Team', dataCentreId,
+      req.user.id, assigneeIds[0] || null,
+      body.detectedAt || now(), now(), now()
+    );
+    const ticketId = Number(result.lastInsertRowid);
+    setAssignees(ticketId, assigneeIds);
+    addActivity(ticketId, req.user, 'create', `Ticket created from ${String(body.source || 'manual entry').toLowerCase()}`);
+    if (assigneeIds.length) {
+      notify(assigneeIds, ticketId, 'assignment', `Assigned: ${number}`, `${title} - assigned by ${req.user.name}`);
+    }
+    return ticketId;
+  });
+
+  audit(actorRef(req.user), 'ticket.create', 'ticket', id, { severity, dataCentreId }, clientIp(req));
+  res.status(201).json(ticketPublic(getTicketRow(id), { withActivity: true }));
+});
+
+app.post('/api/tickets/from-alarms', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+  const { dataCentreId, alarmIds = [], technicianIds = [] } = req.body || {};
+  if (!dataCentreId) return res.status(400).json({ error: 'dataCentreId is required' });
+  if (!Array.isArray(alarmIds) || alarmIds.length === 0) return res.status(400).json({ error: 'Select at least one alarm' });
+  if (!canAccessDataCentre(req.user, dataCentreId)) return res.status(403).json({ error: 'No access to that data centre' });
+
+  const check = validateAssignees(req.user, dataCentreId, technicianIds);
+  if (check.error) return res.status(400).json({ error: check.error });
+  const technicians = check.users.filter((u) => u.role === 'technician');
+  if (technicianIds.length && technicians.length !== technicianIds.length) {
+    return res.status(400).json({ error: 'Incidents can only be assigned to technicians' });
+  }
+
+  const created = [];
+  const skipped = [];
+  tx(() => {
+    for (const alarmId of alarmIds) {
+      const alarm = db.prepare('SELECT * FROM alarms WHERE id = ?').get(alarmId);
+      if (!alarm || alarm.data_centre_id !== dataCentreId) { skipped.push({ id: alarmId, reason: 'Unknown alarm for this data centre' }); continue; }
+      if (alarm.ticket_id) {
+        const t = db.prepare('SELECT number FROM tickets WHERE id = ?').get(alarm.ticket_id);
+        skipped.push({ id: alarmId, reason: `Already tracked as ${t ? t.number : 'an existing ticket'}` });
+        continue;
+      }
+      if (alarm.is_cleared) { skipped.push({ id: alarmId, reason: 'Alarm is already cleared' }); continue; }
+
+      const number = nextTicketNumber();
+      const title = `${alarm.device_name || 'AIVA device'} - ${alarm.description || 'Alarm'}`;
+      const description = [
+        alarm.description || 'Alarm',
+        `Device: ${alarm.device_name || '-'}`,
+        `Site: ${alarm.site_name || '-'}`,
+        `Priority: ${alarm.priority || '-'}${alarm.duration ? ` / active ${alarm.duration}` : ''}`,
+        `Triggered: ${alarm.triggered_at || '-'}`,
+      ].join('\n');
+
+      const result = db.prepare(
+        `INSERT INTO tickets (number, title, description, system, category, location, impact, severity, status, source, team,
+                              data_centre_id, created_by, assignee_id, aiva_alarm_id, detected_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, 'New', 'AIVA monitoring', ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        number, title, description, alarm.device_name || 'AIVA device', alarm.category || 'Other',
+        alarm.site_name || '', alarm.severity || 'P3', alarm.team || 'NOC Team', dataCentreId,
+        req.user.id, technicians[0]?.id || null, alarm.id,
+        alarm.triggered_at || now(), now(), now()
+      );
+      const ticketId = Number(result.lastInsertRowid);
+      setAssignees(ticketId, technicians.map((t) => t.id));
+      db.prepare('UPDATE alarms SET ticket_id = ? WHERE id = ?').run(ticketId, alarm.id);
+      addActivity(ticketId, req.user, 'create', `Ticket created from AIVA alarm ${alarm.id}`);
+      if (technicians.length) {
+        notify(technicians.map((t) => t.id), ticketId, 'assignment', `Assigned: ${number}`, `${title} - assigned by ${req.user.name}`);
+      }
+      created.push({ id: ticketId, number });
+    }
+  });
+
+  audit(actorRef(req.user), 'ticket.create_from_alarms', 'ticket', null, {
+    dataCentreId, created: created.map((c) => c.number), skipped,
+  }, clientIp(req));
+  res.status(201).json({ created, skipped });
+});
+
+app.patch('/api/tickets/:id', requireAuth, (req, res) => {
+  const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
+  if (!t) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canWorkOnTicket(req.user, t)) return res.status(403).json({ error: 'No access to this ticket' });
+
+  const body = req.body || {};
+  const changes = {};
+  const activity = [];
+  const admin = isAdmin(req.user);
+  const technician = req.user.role === 'technician';
+
+  // assignees
+  let newAssigneeIds = null;
+  if (body.assigneeIds !== undefined || body.assigneeId !== undefined) {
+    if (technician) return res.status(403).json({ error: 'Technicians cannot reassign tickets' });
+    newAssigneeIds = Array.isArray(body.assigneeIds) ? body.assigneeIds : body.assigneeId ? [body.assigneeId] : [];
+    const check = validateAssignees(req.user, t.data_centre_id, newAssigneeIds);
+    if (check.error) return res.status(400).json({ error: check.error });
+  }
+
+  // status
+  if (body.status !== undefined && body.status !== t.status) {
+    if (!STATUSES.includes(body.status)) return res.status(400).json({ error: 'Invalid status' });
+    if (technician) {
+      const allowed = { New: ['Acknowledged'], Acknowledged: ['In Progress'], 'In Progress': ['Resolved'] };
+      if (!(allowed[t.status] || []).includes(body.status)) {
+        return res.status(403).json({ error: `Technicians cannot move a ticket from ${t.status} to ${body.status}` });
+      }
+    }
+    if (body.status === 'Resolved' && !(body.resolutionNotes || t.resolution_notes)) {
+      return res.status(400).json({ error: 'Add resolution details before resolving the ticket' });
+    }
+    changes.status = body.status;
+    activity.push(['status', `Status changed ${t.status} → ${body.status}`]);
+  }
+
+  // simple editable fields
+  for (const [key, column] of [
+    ['title', 'title'], ['description', 'description'], ['category', 'category'],
+    ['location', 'location'], ['impact', 'impact'], ['team', 'team'], ['resolutionNotes', 'resolution_notes'],
+  ]) {
+    if (body[key] !== undefined && body[key] !== t[column]) {
+      changes[key] = body[key];
+      if (key === 'resolutionNotes') activity.push(['note', 'Resolution details recorded']);
+    }
+  }
+
+  if (body.severity !== undefined && body.severity !== t.severity) {
+    if (!admin && req.user.role !== 'noc_engineer') return res.status(403).json({ error: 'Only NOC Engineers or administrators can change priority' });
+    if (!['P1', 'P2', 'P3', 'P4'].includes(body.severity)) return res.status(400).json({ error: 'Invalid severity' });
+    changes.severity = body.severity;
+    activity.push(['status', `Priority changed ${t.severity} → ${body.severity}`]);
+  }
+
+  if (body.dataCentreId !== undefined && body.dataCentreId !== t.data_centre_id) {
+    if (!admin) return res.status(403).json({ error: 'Only administrators can move a ticket to another data centre' });
+    if (!db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(body.dataCentreId)) {
+      return res.status(400).json({ error: 'Unknown data centre' });
+    }
+    changes.dataCentreId = body.dataCentreId;
+    activity.push(['status', 'Ticket moved to another data centre']);
+  }
+
+  if (!Object.keys(changes).length && newAssigneeIds === null) {
+    return res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
+  }
+
+  tx(() => {
+    if (changes.status !== undefined) {
+      const status = changes.status;
+      db.prepare('UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?').run(status, now(), t.id);
+      if (status === 'Acknowledged' && !t.acknowledged_at) db.prepare('UPDATE tickets SET acknowledged_at = ? WHERE id = ?').run(now(), t.id);
+      if (status === 'Resolved' || status === 'Closed') {
+        if (!t.resolved_at) db.prepare('UPDATE tickets SET resolved_at = ? WHERE id = ?').run(now(), t.id);
+      } else {
+        db.prepare('UPDATE tickets SET resolved_at = NULL, closed_at = NULL WHERE id = ?').run(t.id);
+      }
+      if (status === 'Closed') db.prepare('UPDATE tickets SET closed_at = ? WHERE id = ?').run(now(), t.id);
+    }
+    for (const [key, value] of Object.entries(changes)) {
+      if (key === 'status') continue;
+      const column = {
+        title: 'title', description: 'description', category: 'category', location: 'location',
+        impact: 'impact', team: 'team', resolutionNotes: 'resolution_notes', severity: 'severity', dataCentreId: 'data_centre_id',
+      }[key];
+      db.prepare(`UPDATE tickets SET ${column} = ?, updated_at = ? WHERE id = ?`).run(value, now(), t.id);
+    }
+    if (newAssigneeIds !== null) {
+      const before = assigneesOf(t.id).map((a) => a.id);
+      setAssignees(t.id, newAssigneeIds);
+      const added = newAssigneeIds.filter((id) => !before.includes(id));
+      const removed = before.filter((id) => !newAssigneeIds.includes(id));
+      const names = (ids) => ids.map((id) => db.prepare('SELECT name FROM users WHERE id = ?').get(id)?.name || id).join(', ');
+      if (added.length) activity.push(['status', `Assigned to ${names(added)}`]);
+      if (removed.length) activity.push(['status', `Unassigned from ${names(removed)}`]);
+      if (added.length) {
+        notify(added, t.id, 'assignment', `Assigned: ${t.number}`, `${t.title} - assigned by ${req.user.name}`);
+      }
+    }
+    for (const [type, text] of activity) addActivity(t.id, req.user, type, text);
+  });
+
+  audit(actorRef(req.user), 'ticket.update', 'ticket', t.id, changes, clientIp(req));
+  res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
+});
+
+app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
+  const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
+  if (!t) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canWorkOnTicket(req.user, t)) return res.status(403).json({ error: 'No access to this ticket' });
+  const text = String((req.body || {}).text || '').trim();
+  if (!text) return res.status(400).json({ error: 'Note text is required' });
+  addActivity(t.id, req.user, 'note', text);
+  db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), t.id);
+  res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
+});
+
+app.post('/api/tickets/:id/notify', requireAuth, (req, res) => {
+  const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
+  if (!t) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canWorkOnTicket(req.user, t)) return res.status(403).json({ error: 'No access to this ticket' });
+  const { channels = [], team, message } = req.body || {};
+  if (!Array.isArray(channels) || channels.length === 0) return res.status(400).json({ error: 'Select at least one channel' });
+  if (!message || !String(message).trim()) return res.status(400).json({ error: 'The notification message is empty' });
+
+  addActivity(t.id, req.user, 'notify', `Notified ${team || t.team} via ${channels.join(', ')}`, String(message));
+  const assigneeIds = assigneesOf(t.id).map((a) => a.id);
+  notify(assigneeIds, t.id, 'notify', `Notification: ${t.number}`, `${team || t.team} notified via ${channels.join(', ')} by ${req.user.name}`);
+  audit(actorRef(req.user), 'ticket.notify', 'ticket', t.id, { channels, team }, clientIp(req));
+  res.json({ ok: true, delivered: { inApp: assigneeIds.length, external: 0 } });
+});
+
+/* ---------- legacy localStorage migration (admin) ---------- */
+
+app.post('/api/tickets/import', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const { tickets = [], fallbackDataCentreId } = req.body || {};
+  if (!Array.isArray(tickets)) return res.status(400).json({ error: 'tickets must be an array' });
+
+  const centres = db.prepare('SELECT * FROM data_centres').all();
+  const byName = new Map(centres.map((c) => [String(c.name).toLowerCase(), c.id]));
+  const usersByName = new Map(db.prepare('SELECT id, name FROM users').all().map((u) => [String(u.name).toLowerCase(), u.id]));
+  const validDate = (v) => {
+    if (!v) return false;
+    const d = new Date(v);
+    return !Number.isNaN(d.getTime());
+  };
+
+  let created = 0;
+  let skipped = 0;
+  tx(() => {
+    for (const legacy of tickets) {
+      const title = String(legacy.title || 'Imported ticket').slice(0, 200);
+      const createdAt = validDate(legacy.createdAt) ? legacy.createdAt : now();
+      if (db.prepare('SELECT 1 FROM tickets WHERE title = ? AND created_at = ?').get(title, createdAt)) {
+        skipped += 1;
+        continue;
+      }
+      const dcId = byName.get(String(legacy.site || '').toLowerCase()) || fallbackDataCentreId || centres[0]?.id;
+      if (!dcId) { skipped += 1; continue; }
+
+      const status = STATUSES.includes(legacy.status) ? legacy.status : 'New';
+      const severity = ['P1', 'P2', 'P3', 'P4'].includes(legacy.severity) ? legacy.severity : 'P3';
+      const assigneeId = legacy.assignee ? usersByName.get(String(legacy.assignee).toLowerCase()) || null : null;
+      const number = nextTicketNumber();
+      const result = db.prepare(
+        `INSERT INTO tickets (number, title, description, system, category, location, impact, severity, status, source, team,
+                              data_centre_id, created_by, assignee_id, aiva_alarm_id, detected_at, created_at, updated_at,
+                              acknowledged_at, resolved_at, closed_at, resolution_notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, '')`
+      ).run(
+        number, title, String(legacy.description || ''), String(legacy.system || 'Legacy system'),
+        String(legacy.category || 'Other'), String(legacy.location || ''), String(legacy.impact || ''),
+        severity, status, String(legacy.source || 'Import'), String(legacy.team || 'NOC Team'),
+        dcId, req.user.id, assigneeId,
+        validDate(legacy.detectedAt) ? legacy.detectedAt : createdAt, createdAt, now(),
+        validDate(legacy.acknowledgedAt) ? legacy.acknowledgedAt : null,
+        validDate(legacy.resolvedAt) ? legacy.resolvedAt : null,
+        status === 'Closed' ? (validDate(legacy.resolvedAt) ? legacy.resolvedAt : now()) : null
+      );
+      const id = Number(result.lastInsertRowid);
+      if (assigneeId) setAssignees(id, [assigneeId]);
+      addActivity(id, req.user, 'create', `Imported from the previous local version (${legacy.id || 'ticket'})`);
+      if (legacy.assignee && !assigneeId) {
+        addActivity(id, req.user, 'status', `Original assignee "${legacy.assignee}" has no matching user - left unassigned`);
+      }
+      if (status !== 'New') addActivity(id, req.user, 'status', `Original status preserved: ${status}`);
+      created += 1;
+    }
+  });
+
+  audit(actorRef(req.user), 'ticket.import_legacy', 'ticket', null, { created, skipped }, clientIp(req));
+  res.json({ created, skipped });
+});
+
+/* ============================================================
+   alarms + AIVA
+   ============================================================ */
+
+function alarmPublic(row) {
+  return {
+    id: row.id,
+    dataCentreId: row.data_centre_id,
+    dataCentreName: row.dc_name || null,
+    siteId: row.site_id,
+    siteName: row.site_name,
+    deviceName: row.device_name,
+    deviceType: row.device_type,
+    description: row.description,
+    priority: row.priority,
+    priorityNum: row.priority_num,
+    severity: row.severity,
+    category: row.category || null,
+    triggeredAt: row.triggered_at,
+    duration: row.duration,
+    isCleared: Boolean(row.is_cleared),
+    ticketId: row.ticket_id,
+    ticketNumber: row.ticket_number || null,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+  };
+}
+
+app.get('/api/alarms', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+  const { dataCentreId, includeCleared } = req.query;
+  const dcIds = accessibleDataCentreIds(req.user);
+  if (!dcIds.length) return res.json([]);
+  if (dataCentreId && !dcIds.includes(dataCentreId)) return res.status(403).json({ error: 'No access to that data centre' });
+
+  const ids = dataCentreId ? [dataCentreId] : dcIds;
+  const rows = db.prepare(
+    `SELECT a.*, dc.name AS dc_name, t.number AS ticket_number
+     FROM alarms a
+     LEFT JOIN data_centres dc ON dc.id = a.data_centre_id
+     LEFT JOIN tickets t ON t.id = a.ticket_id
+     WHERE a.data_centre_id IN (${ids.map(() => '?').join(',')})
+       ${includeCleared === 'true' ? '' : 'AND a.is_cleared = 0'}
+     ORDER BY a.triggered_at DESC LIMIT 500`
+  ).all(...ids);
+  res.json(rows.map(alarmPublic));
+});
+
+app.post('/api/alarms/sync', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), asyncH(async (req, res) => {
+  const result = await aiva.syncAll(actorRef(req.user), clientIp(req));
+  if (!isAdmin(req.user)) {
+    const allowed = new Set(accessibleDataCentreIds(req.user));
+    result.results = (result.results || []).filter((r) => allowed.has(r.dataCentreId));
+  }
+  res.json(result);
+}));
+
+app.post('/api/alarms/import', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const { payload, dataCentreId } = req.body || {};
+  try {
+    const result = aiva.importAlarmPayload(payload, dataCentreId || null, actorRef(req.user), clientIp(req));
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/aiva/status', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+  const cfg = aiva.publicAivaConfig();
+  const dcIds = accessibleDataCentreIds(req.user);
+  if (!isAdmin(req.user)) {
+    const byDc = {};
+    for (const [id, value] of Object.entries(cfg.lastByDc || {})) if (dcIds.includes(id)) byDc[id] = value;
+    cfg.lastByDc = byDc;
+    delete cfg.gatewayUrl;
+    delete cfg.clientId;
+  }
+  res.json(cfg);
+});
+
+app.get('/api/aiva/settings', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  res.json(aiva.publicAivaConfig());
+});
+
+app.put('/api/aiva/settings', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  res.json(aiva.updateAivaSettings(req.body || {}, actorRef(req.user), clientIp(req)));
+});
+
+/* ============================================================
+   dashboard
+   ============================================================ */
+
+app.get('/api/dashboard', requireAuth, (req, res) => {
+  const user = req.user;
+  const recentActivity = db.prepare(
+    `SELECT ta.*, t.number FROM ticket_activity ta JOIN tickets t ON t.id = ta.ticket_id
+     ORDER BY ta.id DESC LIMIT 10`
+  ).all().map((a) => ({ id: a.id, ticketNumber: a.number, actor: a.actor_name, text: a.text, ts: a.created_at }));
+
+  if (isAdmin(user)) {
+    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status NOT IN ('Resolved','Closed')").get().c;
+    const total = db.prepare('SELECT COUNT(*) AS c FROM tickets').get().c;
+    const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')").get().c;
+    const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Resolved','Closed')").get().c;
+    const users = db.prepare('SELECT COUNT(*) AS c FROM users WHERE active = 1').get().c;
+    const techTotal = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1").get().c;
+    const techOnline = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND availability = 'online'").get().c;
+    const alarmsActive = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE is_cleared = 0').get().c;
+    const byDc = db.prepare(
+      `SELECT dc.id, dc.name, dc.code,
+        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id) AS total,
+        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id AND t.status NOT IN ('Resolved','Closed')) AS open,
+        (SELECT COUNT(*) FROM alarms a WHERE a.data_centre_id = dc.id AND a.is_cleared = 0) AS alarms
+       FROM data_centres dc ORDER BY dc.name`
+    ).all();
+    const resolvedRows = db.prepare("SELECT created_at, resolved_at, severity FROM tickets WHERE resolved_at IS NOT NULL").all();
+    const sla = getSetting('sla', {});
+    let met = 0;
+    let mttrMs = 0;
+    for (const row of resolvedRows) {
+      const policy = sla[row.severity];
+      if (!policy) continue;
+      const due = new Date(row.created_at).getTime() + policy.resolve * 60000;
+      if (new Date(row.resolved_at).getTime() <= due) met += 1;
+      mttrMs += new Date(row.resolved_at).getTime() - new Date(row.created_at).getTime();
+    }
+    return res.json({
+      role: user.role,
+      totals: { tickets: total, open, critical, resolved, users, techniciansOnline: techOnline, techniciansTotal: techTotal, alarmsActive },
+      ticketsByDc: byDc,
+      sla: {
+        resolvedTotal: resolvedRows.length,
+        met,
+        compliancePct: resolvedRows.length ? Math.round((met / resolvedRows.length) * 100) : null,
+        mttrMinutes: resolvedRows.length ? Math.round(mttrMs / resolvedRows.length / 60000) : null,
+      },
+      recentActivity,
+    });
+  }
+
+  if (user.role === 'noc_engineer') {
+    const dcIds = accessibleDataCentreIds(user);
+    const dcs = db.prepare('SELECT * FROM data_centres WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(dcIds));
+    const perDc = dcIds.map((dcId) => {
+      const dc = dcs.find((d) => d.id === dcId) || { id: dcId, name: dcId };
+      return {
+        id: dcId,
+        name: dc.name,
+        alarms: db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE data_centre_id = ? AND is_cleared = 0').get(dcId).c,
+        openTickets: db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status NOT IN ('Resolved','Closed')").get(dcId).c,
+        availableTechnicians: db.prepare(
+          `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
+           WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.availability = 'online'`
+        ).get(dcId).c,
+        technicians: db.prepare(
+          `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
+           WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1`
+        ).get(dcId).c,
+      };
+    });
+    const scope = dcIds.length ? `data_centre_id IN (${dcIds.map(() => '?').join(',')})` : '1=0';
+    return res.json({
+      role: user.role,
+      totals: {
+        dataCentres: dcIds.length,
+        openTickets: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND status NOT IN ('Resolved','Closed')`).get(...dcIds).c,
+        unassigned: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND assignee_id IS NULL AND status NOT IN ('Resolved','Closed')`).get(...dcIds).c,
+        critical: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')`).get(...dcIds).c,
+        alarmsActive: db.prepare(`SELECT COUNT(*) AS c FROM alarms WHERE ${scope.replace(/data_centre_id/g, 'data_centre_id')} AND is_cleared = 0`).get(...dcIds).c,
+        availableTechnicians: perDc.reduce((s, d) => s + d.availableTechnicians, 0),
+      },
+      dataCentres: perDc,
+      recentActivity,
+    });
+  }
+
+  // technician
+  const mine = "assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = tickets.id AND ta.user_id = ?)";
+  const count = (extra) => db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE (${mine}) ${extra || ''}`).get(user.id, user.id).c;
+  const dcs = db.prepare(
+    'SELECT dc.* FROM data_centres dc JOIN user_data_centres udc ON udc.data_centre_id = dc.id WHERE udc.user_id = ? ORDER BY dc.name'
+  ).all(user.id);
+  res.json({
+    role: user.role,
+    availability: db.prepare('SELECT availability FROM users WHERE id = ?').get(user.id).availability,
+    totals: {
+      assigned: count(),
+      new: count("AND status = 'New'"),
+      acknowledged: count("AND status = 'Acknowledged'"),
+      inProgress: count("AND status = 'In Progress'"),
+      resolved: count("AND status IN ('Resolved','Closed')"),
+      critical: count("AND severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')"),
+    },
+    dataCentres: dcs.map(dcRow),
+    recentActivity: recentActivity.filter((a) => {
+      const ticket = db.prepare(`SELECT 1 FROM tickets WHERE number = ? AND (${mine})`).get(a.ticketNumber, user.id, user.id);
+      return Boolean(ticket);
+    }).slice(0, 5),
+  });
+});
+
+/* ============================================================
+   audit log, notifications, settings
+   ============================================================ */
+
+app.get('/api/audit', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const { entity, actor, action, limit = 200 } = req.query;
+  const where = [];
+  const params = [];
+  if (entity) { where.push('entity = ?'); params.push(entity); }
+  if (actor) { where.push('actor_name = ?'); params.push(actor); }
+  if (action) { where.push('action LIKE ?'); params.push(`%${action}%`); }
+  const rows = db.prepare(
+    `SELECT * FROM audit_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+     ORDER BY id DESC LIMIT ?`
+  ).all(...params, Math.min(Number(limit) || 200, 1000));
+  res.json(rows.map((r) => ({
+    id: r.id, actorId: r.actor_id, actor: r.actor_name, action: r.action,
+    entity: r.entity, entityId: r.entity_id, details: r.details, ip: r.ip, ts: r.created_at,
+  })));
+});
+
+app.get('/api/notifications', requireAuth, (req, res) => {
+  const rows = db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(req.user.id);
+  const unread = db.prepare('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL').get(req.user.id).c;
+  res.json({
+    unread,
+    items: rows.map((n) => ({
+      id: n.id, ticketId: n.ticket_id, type: n.type, title: n.title, body: n.body, readAt: n.read_at, ts: n.created_at,
+    })),
+  });
+});
+
+app.post('/api/notifications/read', requireAuth, (req, res) => {
+  const { ids, all } = req.body || {};
+  if (all) {
+    db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(now(), req.user.id);
+  } else if (Array.isArray(ids) && ids.length) {
+    const stmt = db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?');
+    for (const id of ids) stmt.run(now(), Number(id), req.user.id);
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/settings', requireAuth, (req, res) => {
+  res.json({ sla: getSetting('sla', {}), org: getSetting('org', {}) });
+});
+
+app.put('/api/settings/sla', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
+  const body = req.body || {};
+  const sla = {};
+  for (const sev of ['P1', 'P2', 'P3', 'P4']) {
+    const item = body[sev];
+    if (!item) return res.status(400).json({ error: `Missing SLA for ${sev}` });
+    const response = Number(item.response);
+    const resolve = Number(item.resolve);
+    if (!Number.isFinite(response) || response <= 0 || !Number.isFinite(resolve) || resolve <= 0) {
+      return res.status(400).json({ error: `SLA for ${sev} must be positive numbers (minutes)` });
+    }
+    if (resolve < response) return res.status(400).json({ error: `Resolve time for ${sev} cannot be shorter than response time` });
+    sla[sev] = { response, resolve };
+  }
+  setSetting('sla', sla);
+  audit(actorRef(req.user), 'settings.sla.update', 'settings', 'sla', sla, clientIp(req));
+  res.json({ sla });
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, app: 'NOC Desk', version: '3.0', time: now() });
+});
+
+/* ============================================================
+   static GUI
+   ============================================================ */
+
+app.use(express.static(ROOT, { index: false, maxAge: 0 }));
+app.get('/', (_req, res) => res.sendFile(path.join(ROOT, 'index.html')));
+app.get('/setup', (_req, res) => res.sendFile(path.join(ROOT, 'index.html')));
+
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) return res.status(404).json({ error: `No route for ${req.method} ${req.path}` });
+  res.status(404).send('Not found');
+});
+
+app.use((err, req, res, _next) => {
+  console.error('[HTTP]', err.message);
+  if (req.path.startsWith('/api/')) return res.status(500).json({ error: 'Internal server error' });
+  res.status(500).send('Internal server error');
+});
+
+/* ============================================================
+   start
+   ============================================================ */
+
+const server = app.listen(PORT, HOST, () => {
+  console.log(`NOC Desk backend listening on http://${HOST}:${PORT}`);
+  aiva.startAutoSync(console);
+});
+
+module.exports = { app, server };

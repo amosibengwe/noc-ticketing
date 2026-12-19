@@ -3,93 +3,432 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NOC Desk · Data Centre Alert Ticketing</title>
+  <title>NOC Desk · Data Centre Incident &amp; Ticket Management</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%2338bdf8'/%3E%3Ctext x='50' y='70' font-size='58' text-anchor='middle' fill='%2303111f'%3E%E2%97%88%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark" aria-hidden="true">◈</div>
-      <div>
-        <div class="brand-name">NOC Desk</div>
-        <div class="brand-sub">Data Centre Alert Ticketing</div>
+  <!-- ================= Authentication ================= -->
+  <div id="authView" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">◈</div>
+        <div>
+          <div class="brand-name">NOC Desk</div>
+          <div class="brand-sub">Data Centre Incident &amp; Ticket Management</div>
+        </div>
       </div>
+
+      <form id="loginForm" class="auth-panel">
+        <h1>Sign in</h1>
+        <p class="auth-sub">Use the account created for you by an administrator.</p>
+        <label class="field">Email
+          <input id="loginEmail" type="email" autocomplete="username" placeholder="name@company.com" />
+        </label>
+        <label class="field">Password
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Your password" />
+        </label>
+        <div id="loginError" class="form-error hidden"></div>
+        <button class="btn primary auth-submit" id="loginSubmit" type="submit">Sign in</button>
+        <p class="auth-hint">First time here? Open the setup link your administrator gave you.</p>
+      </form>
+
+      <form id="setupForm" class="auth-panel hidden">
+        <h1>Set your password</h1>
+        <p class="auth-sub" id="setupWho">Activate your account with the one-time token you received.</p>
+        <label class="field">One-time setup token
+          <input id="setupToken" autocomplete="off" placeholder="Paste the token" />
+        </label>
+        <label class="field">New password
+          <input id="setupPassword" type="password" autocomplete="new-password" placeholder="At least 10 characters, letters and numbers" />
+        </label>
+        <label class="field">Confirm password
+          <input id="setupPassword2" type="password" autocomplete="new-password" placeholder="Repeat the password" />
+        </label>
+        <div id="setupError" class="form-error hidden"></div>
+        <button class="btn primary auth-submit" type="submit">Activate account</button>
+        <p class="auth-hint"><a href="#" id="backToLogin">Back to sign in</a></p>
+      </form>
     </div>
-    <div class="topbar-actions">
-      <button class="on-shift on-shift-btn" id="btnUsers" type="button" title="Manage the technician team">On shift · <strong id="onShiftName">No one on shift</strong></button>
-      <button class="btn ghost" id="btnImport" type="button">Import</button>
-      <button class="btn ghost" id="btnExport" type="button">Export</button>
-      <input type="file" id="importFile" accept="application/json" hidden />
-      <button class="btn primary" id="btnNewTicket" type="button">+ New alert ticket</button>
+  </div>
+
+  <!-- ================= Application ================= -->
+  <div id="appView" class="app hidden">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">◈</div>
+        <div>
+          <div class="brand-name">NOC Desk</div>
+          <div class="brand-sub">Data Centre Incident &amp; Ticket Management</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="on-shift on-shift-btn hidden" id="btnAvailability" type="button" title="Change your availability"></button>
+        <button class="btn ghost notif-btn" id="btnNotifications" type="button" title="Notifications">
+          <span aria-hidden="true">✉</span><span id="notifCount" class="notif-count hidden">0</span>
+        </button>
+        <span class="user-chip" id="userChip"></span>
+        <button class="btn ghost" id="btnLogout" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <nav class="sidebar" id="sideNav" aria-label="Main navigation"></nav>
+
+      <main class="content" id="content">
+        <!-- Dashboard -->
+        <section id="view-dashboard" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1 id="dashTitle">Dashboard</h1>
+              <p class="view-sub" id="dashSub"></p>
+            </div>
+            <div class="view-actions" id="dashActions"></div>
+          </div>
+          <div id="dashContent"></div>
+        </section>
+
+        <!-- Tickets -->
+        <section id="view-tickets" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Tickets</h1>
+              <p class="view-sub" id="ticketsSub">Incidents and alerts tracked in the system.</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn ghost" id="btnImport" type="button">Import</button>
+              <button class="btn ghost" id="btnExport" type="button">Export</button>
+              <button class="btn primary" id="btnNewTicket" type="button">+ New alert ticket</button>
+            </div>
+          </div>
+
+          <section class="toolbar" aria-label="Ticket filters">
+            <div class="search-wrap">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input id="searchInput" type="search" placeholder="Search by ticket, system, rack, assignee…" aria-label="Search tickets" />
+            </div>
+            <select id="filterStatus" aria-label="Filter by status">
+              <option value="">All statuses</option>
+              <option>New</option>
+              <option>Acknowledged</option>
+              <option>In Progress</option>
+              <option>Resolved</option>
+              <option>Closed</option>
+            </select>
+            <select id="filterSeverity" aria-label="Filter by severity">
+              <option value="">All severities</option>
+              <option value="P1">P1 · Critical</option>
+              <option value="P2">P2 · High</option>
+              <option value="P3">P3 · Medium</option>
+              <option value="P4">P4 · Low</option>
+            </select>
+            <select id="filterSite" aria-label="Filter by data centre">
+              <option value="">All data centres</option>
+            </select>
+            <select id="filterAssignee" aria-label="Filter by assignee">
+              <option value="">All assignees</option>
+            </select>
+            <button class="btn ghost small" id="btnClearFilters" type="button">Clear</button>
+          </section>
+
+          <section class="board">
+            <div class="table-card">
+              <div class="table-head">
+                <h2>Ticket queue</h2>
+                <span id="queueCount" class="muted"></span>
+              </div>
+              <div class="table-scroll">
+                <table class="ticket-table">
+                  <thead>
+                    <tr>
+                      <th>Ticket</th>
+                      <th>Sev</th>
+                      <th>Alert / system</th>
+                      <th>Data centre</th>
+                      <th>Status</th>
+                      <th>Assignee</th>
+                      <th>SLA</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ticketRows"></tbody>
+                </table>
+              </div>
+              <div id="emptyState" class="empty hidden">
+                <div class="empty-icon" aria-hidden="true">◌</div>
+                <p>No tickets match the current filters.</p>
+                <button class="btn ghost" id="btnClearEmpty" type="button">Clear filters</button>
+              </div>
+            </div>
+            <aside id="detailPanel" class="detail hidden" aria-label="Ticket details"></aside>
+          </section>
+        </section>
+
+        <!-- Alarm console -->
+        <section id="view-alarms" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Alarm console</h1>
+              <p class="view-sub">Live AIVA alarms for your data centres. Create incident tickets directly from alarms.</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn ghost" id="btnAlarmRefresh" type="button">↻ Refresh alarms</button>
+              <button class="btn primary" id="btnAlarmCreate" type="button" disabled>Create tickets from selection</button>
+            </div>
+          </div>
+          <div class="alarm-bar">
+            <label class="field field-inline">Data centre
+              <select id="alarmDcSelect"></select>
+            </label>
+            <div id="alarmSyncStatus" class="alarm-sync-status"></div>
+          </div>
+          <div class="table-card">
+            <div class="table-head">
+              <h2>Active alarms</h2>
+              <span id="alarmCount" class="muted"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="ticket-table alarm-table">
+                <thead>
+                  <tr>
+                    <th class="col-check"><input type="checkbox" id="alarmSelectAll" aria-label="Select all alarms" /></th>
+                    <th>Sev</th>
+                    <th>Alarm / device</th>
+                    <th>Data centre</th>
+                    <th>Status</th>
+                    <th>First detected</th>
+                    <th>Last updated</th>
+                    <th>Ticket</th>
+                  </tr>
+                </thead>
+                <tbody id="alarmRows"></tbody>
+              </table>
+            </div>
+            <div id="alarmEmpty" class="empty hidden">
+              <div class="empty-icon" aria-hidden="true">◌</div>
+              <p>No active alarms for this data centre.</p>
+            </div>
+          </div>
+          <div id="alarmSelectionBar" class="selection-bar hidden">
+            <span id="alarmSelectionText"></span>
+            <button class="btn small ghost" id="btnAlarmClearSelection" type="button">Clear selection</button>
+          </div>
+        </section>
+
+        <!-- Users -->
+        <section id="view-users" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>NOC users</h1>
+              <p class="view-sub">Manage NOC Engineers and Technicians, their roles, data centres and availability.</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn primary" id="btnAddUser" type="button">+ Add user</button>
+            </div>
+          </div>
+          <section class="toolbar">
+            <div class="search-wrap">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input id="userSearch" type="search" placeholder="Search by name or email…" aria-label="Search users" />
+            </div>
+            <select id="userRoleFilter" aria-label="Filter by role">
+              <option value="">All roles</option>
+              <option value="super_admin">Super Administrators</option>
+              <option value="admin">Administrators</option>
+              <option value="noc_engineer">NOC Engineers</option>
+              <option value="technician">Technicians</option>
+            </select>
+            <select id="userDcFilter" aria-label="Filter by data centre">
+              <option value="">All data centres</option>
+            </select>
+          </section>
+          <div class="table-card">
+            <div class="table-head"><h2>Users</h2><span id="userCount" class="muted"></span></div>
+            <div class="table-scroll">
+              <table class="ticket-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Email</th>
+                    <th>Role</th>
+                    <th>Data centres</th>
+                    <th>Availability</th>
+                    <th>Status</th>
+                    <th>Last login</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="userRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Data centres -->
+        <section id="view-data-centres" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Data centres</h1>
+              <p class="view-sub">Sites, their AIVA mapping, assigned staff and ticket load.</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn primary" id="btnAddDc" type="button">+ Add data centre</button>
+            </div>
+          </div>
+          <div class="table-card">
+            <div class="table-head"><h2>Data centres</h2><span id="dcCount" class="muted"></span></div>
+            <div class="table-scroll">
+              <table class="ticket-table">
+                <thead>
+                  <tr>
+                    <th>Code</th>
+                    <th>Name</th>
+                    <th>Location</th>
+                    <th>Engineers</th>
+                    <th>Technicians</th>
+                    <th>Open tickets</th>
+                    <th>Alarms</th>
+                    <th>AIVA site</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="dcRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Audit log -->
+        <section id="view-audit" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Audit log</h1>
+              <p class="view-sub">Administrative and user activity across the system.</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn ghost" id="btnAuditRefresh" type="button">↻ Refresh</button>
+            </div>
+          </div>
+          <section class="toolbar">
+            <div class="search-wrap">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input id="auditSearch" type="search" placeholder="Filter by action, e.g. ticket.create…" aria-label="Filter audit log" />
+            </div>
+            <select id="auditEntityFilter" aria-label="Filter by entity">
+              <option value="">All entities</option>
+              <option value="user">User</option>
+              <option value="ticket">Ticket</option>
+              <option value="data_centre">Data centre</option>
+              <option value="aiva">AIVA</option>
+              <option value="settings">Settings</option>
+            </select>
+          </section>
+          <div class="table-card">
+            <div class="table-head"><h2>Recent activity</h2><span id="auditCount" class="muted"></span></div>
+            <div class="table-scroll">
+              <table class="ticket-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Actor</th>
+                    <th>Action</th>
+                    <th>Entity</th>
+                    <th>Details</th>
+                    <th>IP</th>
+                  </tr>
+                </thead>
+                <tbody id="auditRows"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Settings -->
+        <section id="view-settings" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Settings</h1>
+              <p class="view-sub">AIVA integration, SLA policy and your account security.</p>
+            </div>
+          </div>
+
+          <div class="settings-grid">
+            <article class="settings-card" data-admin-only="true">
+              <div class="settings-head">
+                <h2>AIVA integration</h2>
+                <span class="settings-hint">Alarms are fetched in the background; the token never leaves the server.</span>
+              </div>
+              <div class="form-grid">
+                <label class="field">Gateway URL
+                  <input id="aivaGateway" placeholder="https://gateway.aivacloud.net" />
+                </label>
+                <label class="field">Client ID
+                  <input id="aivaClientId" placeholder="client id" />
+                </label>
+                <label class="field">API token <span class="muted" id="aivaTokenState"></span>
+                  <input id="aivaToken" type="password" autocomplete="off" placeholder="Paste a token to replace the stored one" />
+                </label>
+                <label class="field">Sync interval (seconds)
+                  <input id="aivaInterval" type="number" min="30" step="30" />
+                </label>
+                <label class="check span-2"><input type="checkbox" id="aivaAutoSync" /> Automatic background synchronisation</label>
+                <label class="check span-2"><input type="checkbox" id="aivaClearToken" /> Remove the stored token</label>
+              </div>
+              <div class="settings-actions">
+                <button class="btn primary" id="btnAivaSave" type="button">Save AIVA settings</button>
+                <button class="btn ghost" id="btnAivaSync" type="button">Sync now</button>
+                <button class="btn ghost" id="btnAivaImport" type="button">Import AIVA JSON</button>
+                <input type="file" id="aivaImportFile" accept="application/json" hidden />
+              </div>
+              <div id="aivaStatusBox" class="aiva-status-box"></div>
+              <p class="settings-hint">Each data centre's AIVA <code>site_id</code> is configured in Data centres → Edit. Alarms are filtered per site, never mixed.</p>
+            </article>
+
+            <article class="settings-card" data-admin-only="true">
+              <div class="settings-head">
+                <h2>SLA policy</h2>
+                <span class="settings-hint">Response and resolution targets per severity, in minutes.</span>
+              </div>
+              <div id="slaEditor"></div>
+              <div class="settings-actions">
+                <button class="btn primary" id="btnSlaSave" type="button">Save SLA policy</button>
+              </div>
+            </article>
+
+            <article class="settings-card">
+              <div class="settings-head">
+                <h2>Your account</h2>
+                <span class="settings-hint" id="accountSummary"></span>
+              </div>
+              <div class="settings-actions">
+                <button class="btn ghost" id="btnChangePassword" type="button">Change password</button>
+                <button class="btn ghost" id="btnLegacyImport" type="button">Import old local tickets</button>
+              </div>
+              <p class="settings-hint">The legacy import brings tickets saved in this browser by the previous version into the central database.</p>
+            </article>
+          </div>
+        </section>
+
+        <!-- Notifications -->
+        <section id="view-notifications" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Notifications</h1>
+              <p class="view-sub">Assignments and updates sent to you.</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn ghost" id="btnReadAll" type="button">Mark all read</button>
+            </div>
+          </div>
+          <div id="notificationList" class="notification-list"></div>
+        </section>
+      </main>
     </div>
-  </header>
+  </div>
 
-  <main class="layout">
-    <section class="stats" id="stats" aria-label="Queue overview"></section>
+  <!-- ================= Modals ================= -->
 
-    <section class="toolbar" aria-label="Ticket filters">
-      <div class="search-wrap">
-        <span class="search-icon" aria-hidden="true">⌕</span>
-        <input id="searchInput" type="search" placeholder="Search by ticket, system, rack, assignee…" aria-label="Search tickets" />
-      </div>
-      <select id="filterStatus" aria-label="Filter by status">
-        <option value="">All statuses</option>
-        <option>New</option>
-        <option>Acknowledged</option>
-        <option>In Progress</option>
-        <option>Resolved</option>
-        <option>Closed</option>
-      </select>
-      <select id="filterSeverity" aria-label="Filter by severity">
-        <option value="">All severities</option>
-        <option value="P1">P1 · Critical</option>
-        <option value="P2">P2 · High</option>
-        <option value="P3">P3 · Medium</option>
-        <option value="P4">P4 · Low</option>
-      </select>
-      <select id="filterSite" aria-label="Filter by data centre">
-        <option value="">All data centres</option>
-      </select>
-      <select id="filterAssignee" aria-label="Filter by assignee">
-        <option value="">All assignees</option>
-      </select>
-      <button class="btn ghost small" id="btnClearFilters" type="button">Clear</button>
-    </section>
-
-    <section class="board">
-      <div class="table-card">
-        <div class="table-head">
-          <h2>Active queue</h2>
-          <span id="queueCount" class="muted"></span>
-        </div>
-        <div class="table-scroll">
-          <table class="ticket-table">
-            <thead>
-              <tr>
-                <th>Ticket</th>
-                <th>Sev</th>
-                <th>Alert / system</th>
-                <th>Data centre</th>
-                <th>Status</th>
-                <th>Assignee</th>
-                <th>SLA</th>
-              </tr>
-            </thead>
-            <tbody id="ticketRows"></tbody>
-          </table>
-        </div>
-        <div id="emptyState" class="empty hidden">
-          <div class="empty-icon" aria-hidden="true">◌</div>
-          <p>No tickets match the current filters.</p>
-          <button class="btn ghost" id="btnClearEmpty" type="button">Clear filters</button>
-        </div>
-      </div>
-
-      <aside id="detailPanel" class="detail hidden" aria-label="Ticket details"></aside>
-    </section>
-  </main>
-
-  <!-- New ticket modal -->
+  <!-- New ticket modal (kept from the existing UI) -->
   <div class="modal-backdrop hidden" id="modalNew" role="dialog" aria-modal="true" aria-labelledby="newTitle">
     <div class="modal modal-lg">
       <div class="modal-head">
@@ -187,7 +526,7 @@
     </div>
   </div>
 
-  <!-- Notify team modal -->
+  <!-- Notify team modal (kept from the existing UI) -->
   <div class="modal-backdrop hidden" id="modalNotify" role="dialog" aria-modal="true" aria-labelledby="notifyTitle">
     <div class="modal">
       <div class="modal-head">
@@ -220,30 +559,183 @@
     </div>
   </div>
 
-  <!-- Technician team -->
-  <div class="modal-backdrop hidden" id="modalUsers" role="dialog" aria-modal="true" aria-labelledby="usersTitle">
+  <!-- User create/edit modal -->
+  <div class="modal-backdrop hidden" id="modalUser" role="dialog" aria-modal="true" aria-labelledby="userModalTitle">
     <div class="modal">
       <div class="modal-head">
         <div>
-          <h2 id="usersTitle">Technician team</h2>
-          <p class="modal-sub">People who can be assigned NOC tickets.</p>
+          <h2 id="userModalTitle">Add user</h2>
+          <p class="modal-sub">The user receives a one-time setup link to choose their own password.</p>
         </div>
-        <button class="icon-btn" type="button" data-close="modalUsers" aria-label="Close">×</button>
+        <button class="icon-btn" type="button" data-close="modalUser" aria-label="Close">×</button>
       </div>
+      <form id="formUser" novalidate>
+        <input type="hidden" id="uId" />
+        <div class="form-grid">
+          <label class="field">Full name <span class="req">*</span>
+            <input id="uName" placeholder="e.g. Jane Mwangi" />
+          </label>
+          <label class="field">Email <span class="req">*</span>
+            <input id="uEmail" type="email" placeholder="name@company.com" />
+          </label>
+          <label class="field">Role
+            <select id="uRole">
+              <option value="technician">Technician</option>
+              <option value="noc_engineer">NOC Engineer</option>
+              <option value="admin" class="admin-only-option">Administrator</option>
+              <option value="super_admin" class="admin-only-option">Super Administrator</option>
+            </select>
+          </label>
+          <label class="field">Availability
+            <select id="uAvailability">
+              <option value="offline">Offline</option>
+              <option value="online">Online</option>
+            </select>
+          </label>
+          <div class="field span-2">Assigned data centres
+            <div id="uDcList" class="check-grid"></div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn ghost" data-close="modalUser">Cancel</button>
+          <button type="submit" class="btn primary" id="uSubmit">Save user</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
-      <ul id="userList" class="user-list"></ul>
-
-      <div class="user-add">
-        <label class="field">Name
-          <input id="newUserName" placeholder="e.g. Jane Mwangi" />
-        </label>
-        <label class="field">Role
-          <input id="newUserRole" placeholder="e.g. NOC Technician" />
-        </label>
-        <button class="btn primary" id="btnAddUser" type="button">Add member</button>
+  <!-- Data centre create/edit modal -->
+  <div class="modal-backdrop hidden" id="modalDc" role="dialog" aria-modal="true" aria-labelledby="dcModalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="dcModalTitle">Add data centre</h2>
+          <p class="modal-sub">Sites group alarms, tickets and staff. The AIVA site ID links a site to its monitoring alarms.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalDc" aria-label="Close">×</button>
       </div>
+      <form id="formDc" novalidate>
+        <input type="hidden" id="dcId" />
+        <div class="form-grid">
+          <label class="field">Name <span class="req">*</span>
+            <input id="dcName" placeholder="e.g. Primary Data Centre" />
+          </label>
+          <label class="field">Unique code
+            <input id="dcCode" placeholder="e.g. DC-001 (auto if empty)" />
+          </label>
+          <label class="field">Location
+            <input id="dcLocation" placeholder="City / address" />
+          </label>
+          <label class="field">AIVA site ID
+            <input id="dcAivaSite" placeholder="AIVA site_id for this data centre" />
+          </label>
+          <label class="field span-2">Description
+            <textarea id="dcDescription" rows="3" placeholder="What this site contains…"></textarea>
+          </label>
+          <label class="field">Status
+            <select id="dcStatus">
+              <option value="active">Active</option>
+              <option value="inactive">Inactive</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn ghost" data-close="modalDc">Cancel</button>
+          <button type="submit" class="btn primary">Save data centre</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
-      <p class="side-hint">“On shift” sets who is acting in this session. Removing a member unassigns their tickets.</p>
+  <!-- Assign selected alarms -->
+  <div class="modal-backdrop hidden" id="modalAssign" role="dialog" aria-modal="true" aria-labelledby="assignTitle">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2 id="assignTitle">Create tickets from alarms</h2>
+          <p class="modal-sub" id="assignSub">Review the selection and assign it to technicians.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalAssign" aria-label="Close">×</button>
+      </div>
+      <div id="assignAlarmList" class="assign-alarm-list"></div>
+      <h3 class="assign-tech-head">Technicians at this data centre</h3>
+      <div id="assignTechList" class="assign-tech-list"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" data-close="modalAssign">Cancel</button>
+        <button type="button" class="btn primary" id="btnAssignConfirm">Create tickets</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- One-time token reveal -->
+  <div class="modal-backdrop hidden" id="modalToken" role="dialog" aria-modal="true" aria-labelledby="tokenTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="tokenTitle">One-time setup link</h2>
+          <p class="modal-sub">Share this securely with the user. It is shown only once and expires in 7 days.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalToken" aria-label="Close">×</button>
+      </div>
+      <div id="tokenTarget" class="notify-summary"></div>
+      <label class="field" style="margin-top:12px">Setup link
+        <input id="tokenLink" readonly />
+      </label>
+      <div class="modal-foot">
+        <button class="btn ghost" id="btnCopyToken" type="button">Copy link</button>
+        <button class="btn primary" data-close="modalToken" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Change password -->
+  <div class="modal-backdrop hidden" id="modalPassword" role="dialog" aria-modal="true" aria-labelledby="passwordTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="passwordTitle">Change password</h2>
+          <p class="modal-sub">At least 10 characters, letters and numbers.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalPassword" aria-label="Close">×</button>
+      </div>
+      <form id="formPassword" novalidate>
+        <div class="form-grid">
+          <label class="field span-2">Current password
+            <input id="pCurrent" type="password" autocomplete="current-password" />
+          </label>
+          <label class="field">New password
+            <input id="pNew" type="password" autocomplete="new-password" />
+          </label>
+          <label class="field">Confirm new password
+            <input id="pNew2" type="password" autocomplete="new-password" />
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn ghost" data-close="modalPassword">Cancel</button>
+          <button type="submit" class="btn primary">Change password</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Legacy local-ticket import -->
+  <div class="modal-backdrop hidden" id="modalLegacy" role="dialog" aria-modal="true" aria-labelledby="legacyTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="legacyTitle">Import old local tickets</h2>
+          <p class="modal-sub">Tickets saved in this browser by the previous version of NOC Desk.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalLegacy" aria-label="Close">×</button>
+      </div>
+      <div id="legacySummary" class="notify-summary"></div>
+      <label class="field" style="margin-top:12px">Fallback data centre for unknown site names
+        <select id="legacyDc"></select>
+      </label>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" data-close="modalLegacy">Cancel</button>
+        <button type="button" class="btn primary" id="btnLegacyConfirm">Import tickets</button>
+      </div>
     </div>
   </div>
 

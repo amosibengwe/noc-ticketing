@@ -1,34 +1,24 @@
 /* ============================================================
-   NOC Desk – Data Centre Alert Ticketing
-   Front-end demo app: state is persisted in localStorage.
+   NOC Desk - Data Centre Incident & Ticket Management
+   Frontend SPA: talks to the NOC Desk backend API.
+   The existing look and ticket workflow are preserved.
    ============================================================ */
 
 'use strict';
 
-/* ---------- Domain constants ---------- */
+/* ---------- Domain constants (kept from the original app) ---------- */
 
 const MINUTE = 60 * 1000;
-
-const SLA = {
-  P1: { response: 15, resolve: 4 * 60 },
-  P2: { response: 30, resolve: 8 * 60 },
-  P3: { response: 2 * 60, resolve: 24 * 60 },
-  P4: { response: 8 * 60, resolve: 72 * 60 },
-};
 
 const STATUSES = ['New', 'Acknowledged', 'In Progress', 'Resolved', 'Closed'];
 const STATUS_RANK = { New: 0, Acknowledged: 1, 'In Progress': 2, Resolved: 3, Closed: 4 };
 
-const SITES = [
-  'Primary Data Centre',
-  'CRDB Tanzania',
-  'Temeke TCO A',
-  'Temeke TCO B',
-  'Salasala C',
-  'Tigo - Salasala',
-  'Tigo - Salasala PH2',
-  'Centenary Masaka 01',
-];
+const ROLE_LABELS = {
+  super_admin: 'Super Administrator',
+  admin: 'Administrator',
+  noc_engineer: 'NOC Engineer',
+  technician: 'Technician',
+};
 
 const TEAMS = {
   'NOC Team': { email: 'noc-team@example.com', desc: '24×7 NOC bridge' },
@@ -55,9 +45,33 @@ const CATEGORY_TEAM = {
   Other: 'NOC Team',
 };
 
-const STORE_KEY = 'nocdesk.v1';
+/* ---------- App state ---------- */
 
-/* ---------- Small utilities ---------- */
+const S = {
+  me: null,
+  user: null,
+  permissions: {},
+  dcs: [],
+  users: [],
+  tickets: [],
+  ticket: null,
+  alarms: [],
+  alarmDcId: '',
+  alarmSelection: new Set(),
+  aiva: null,
+  settings: { sla: {}, org: {} },
+  dashboard: null,
+  audit: [],
+  notifications: { unread: 0, items: [] },
+  filters: { search: '', status: '', severity: '', site: '', assignee: '' },
+  userFilters: { search: '', role: '', dc: '' },
+  view: 'dashboard',
+  pollTimer: null,
+  modalTechs: [],
+  notifyTicket: null,
+};
+
+/* ---------- Small utilities (kept) ---------- */
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -71,20 +85,18 @@ function esc(value) {
     .replace(/'/g, '&#39;');
 }
 
-const nowIso = () => new Date().toISOString();
-
-function getTicket(id) {
-  return state.tickets.find((t) => t.id === id) || null;
-}
-
 function fmtDateTime(iso) {
-  return new Date(iso).toLocaleString(undefined, {
+  if (!iso) return '–';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '–';
+  return d.toLocaleString(undefined, {
     year: 'numeric', month: 'short', day: '2-digit',
     hour: '2-digit', minute: '2-digit',
   });
 }
 
 function timeAgo(iso) {
+  if (!iso) return '–';
   const diff = Date.now() - new Date(iso).getTime();
   if (diff < 45 * 1000) return 'just now';
   const mins = Math.round(diff / MINUTE);
@@ -105,40 +117,33 @@ function fmtDur(ms) {
   return remH ? `${days}d ${remH}h` : `${days}d`;
 }
 
-function fmtPolicy(mins) {
-  return mins >= 60 ? `${Math.round(mins / 60)}h` : `${mins}m`;
-}
+const fmtPolicy = (mins) => (mins >= 60 ? `${Math.round(mins / 60)}h` : `${mins}m`);
 
 function toLocalInput(date) {
   const local = new Date(date.getTime() - date.getTimezoneOffset() * MINUTE);
   return local.toISOString().slice(0, 16);
 }
 
-function splitSite(site) {
-  const [code, city] = site.split(' · ');
-  return { code: code || site, city: city || '' };
+function initials(name) {
+  return String(name || '?').trim().split(/\s+/).map((p) => p[0]).slice(0, 2).join('').toUpperCase();
 }
 
-function allSites() {
-  const known = state && Array.isArray(state.tickets) ? state.tickets.map((t) => t.site) : [];
-  return [...new Set([...SITES, ...known])].filter(Boolean).sort();
+function debounce(fn, ms = 250) {
+  let timer = null;
+  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
 }
 
-function currentTech() {
-  const user = state.users.find((u) => u.id === state.currentUserId);
-  return user ? user.name : 'NOC Desk';
-}
+const SEV_CLASS = { P1: 'sev-p1', P2: 'sev-p2', P3: 'sev-p3', P4: 'sev-p4' };
+const STATUS_CLASS = {
+  New: 'st-new', Acknowledged: 'st-ack', 'In Progress': 'st-prog', Resolved: 'st-res', Closed: 'st-closed',
+};
+const sevClass = (s) => SEV_CLASS[s] || 'sev-p3';
+const statusClass = (s) => STATUS_CLASS[s] || 'st-new';
 
-function act(ts, actor, type, text, message) {
-  const entry = { ts, actor, type, text };
-  if (message) entry.message = message;
-  return entry;
-}
-
-/* ---------- SLA ---------- */
+/* ---------- SLA (computed client-side from the server SLA policy) ---------- */
 
 function slaInfo(ticket) {
-  const policy = SLA[ticket.severity] || SLA.P3;
+  const policy = (S.settings.sla || {})[ticket.severity] || { response: 120, resolve: 1440 };
   const created = new Date(ticket.createdAt).getTime();
 
   if (ticket.status === 'Closed') {
@@ -153,9 +158,7 @@ function slaInfo(ticket) {
       label: met ? 'SLA met' : 'SLA breached',
       cls: met ? 'sla-met' : 'sla-late',
       text: met ? `Resolved in ${fmtDur(resolved - created)}` : `${fmtDur(resolved - due)} late`,
-      overdue: !met,
-      met,
-      due,
+      overdue: !met, met, due,
       total: policy.resolve * MINUTE,
       elapsed: Math.min(resolved - created, policy.resolve * MINUTE),
     };
@@ -171,178 +174,501 @@ function slaInfo(ticket) {
     label: acknowledged ? 'Resolve SLA' : 'Response SLA',
     cls: diff < 0 ? 'sla-late' : diff < 15 * MINUTE ? 'sla-warn' : 'sla-ok',
     text: diff < 0 ? `${fmtDur(-diff)} overdue` : `${fmtDur(diff)} left`,
-    overdue: diff < 0,
-    met: false,
-    due,
-    total,
-    elapsed,
+    overdue: diff < 0, met: false, due, total, elapsed,
     pct: Math.min(100, Math.max(0, (elapsed / total) * 100)),
   };
 }
 
-/* ---------- State ---------- */
+/* ---------- API layer ---------- */
 
-let state = loadState();
-let selectedId = null;
-let notifyTicketId = null;
-
-const filters = { search: '', status: '', severity: '', site: '', assignee: '' };
-
-function saveState() {
-  try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(state));
-  } catch (err) {
-    console.warn('Could not persist NOC Desk state', err);
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
   }
 }
 
-function loadState() {
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'noc-desk',
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* no body */ }
+
+  if (res.status === 401 && !path.startsWith('/api/auth/login')) {
+    showAuth();
+    throw new ApiError(401, 'Your session expired. Sign in again.');
+  }
+  if (!res.ok) throw new ApiError(res.status, (data && data.error) || `Request failed (${res.status})`);
+  return data;
+}
+
+/* ---------- Toast & modals (kept from the original UI) ---------- */
+
+let toastTimer = null;
+function toast(message) {
+  const el = $('#toast');
+  el.textContent = message;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+}
+
+function openModal(id) {
+  const modal = document.getElementById(id);
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  document.body.classList.add('modal-open');
+  const focusable = modal.querySelector('input:not([type="hidden"]), select, textarea, button');
+  if (focusable) setTimeout(() => focusable.focus(), 0);
+}
+
+function closeModal(id) {
+  const modal = document.getElementById(id);
+  if (!modal) return;
+  modal.classList.add('hidden');
+  if (!$('.modal-backdrop:not(.hidden)')) document.body.classList.remove('modal-open');
+}
+
+async function copyText(text) {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.tickets)) {
-        return ensureStateDefaults(parsed);
-      }
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    area.remove();
+    return ok;
+  }
+}
+
+/* ============================================================
+   Authentication
+   ============================================================ */
+
+function showAuth() {
+  $('#authView').classList.remove('hidden');
+  $('#appView').classList.add('hidden');
+  if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
+  S.me = null;
+  S.user = null;
+}
+
+function showLogin() {
+  $('#loginForm').classList.remove('hidden');
+  $('#setupForm').classList.add('hidden');
+}
+
+async function openSetup(token) {
+  $('#loginForm').classList.add('hidden');
+  $('#setupForm').classList.remove('hidden');
+  $('#setupToken').value = token || '';
+  const err = $('#setupError');
+  err.classList.add('hidden');
+  if (!token) return;
+  try {
+    const info = await api('GET', `/api/auth/setup/${encodeURIComponent(token)}`);
+    if (info.valid) {
+      $('#setupWho').textContent = `Activating ${info.name} (${info.email}). Choose a password to finish.`;
+    } else {
+      err.textContent = 'This setup link is invalid or has expired. Ask an administrator for a new one.';
+      err.classList.remove('hidden');
     }
-  } catch (err) {
-    console.warn('Could not read stored NOC Desk state', err);
-  }
-  const initial = ensureStateDefaults(emptyState());
+  } catch (_) { /* the form will report it on submit */ }
+}
+
+async function boot() {
+  const params = new URLSearchParams(location.search);
+  const setupToken = params.get('token');
+
+  $('#loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('#loginError');
+    err.classList.add('hidden');
+    $('#loginSubmit').disabled = true;
+    try {
+      const me = await api('POST', '/api/auth/login', {
+        email: $('#loginEmail').value.trim(),
+        password: $('#loginPassword').value,
+      });
+      $('#loginPassword').value = '';
+      await enterApp(me);
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.classList.remove('hidden');
+    } finally {
+      $('#loginSubmit').disabled = false;
+    }
+  });
+
+  $('#backToLogin').addEventListener('click', (e) => {
+    e.preventDefault();
+    history.replaceState(null, '', location.pathname === '/setup' ? '/' : location.pathname);
+    showLogin();
+  });
+
+  $('#setupForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('#setupError');
+    err.classList.add('hidden');
+    const password = $('#setupPassword').value;
+    if (password !== $('#setupPassword2').value) {
+      err.textContent = 'The passwords do not match';
+      err.classList.remove('hidden');
+      return;
+    }
+    try {
+      await api('POST', '/api/auth/setup', { token: $('#setupToken').value.trim(), password });
+      toast('Account activated. Sign in with your new password.');
+      history.replaceState(null, '', '/');
+      $('#loginEmail').value = '';
+      showLogin();
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.classList.remove('hidden');
+    }
+  });
+
   try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(initial));
-  } catch (err) {
-    console.warn('Could not persist initial state', err);
+    const me = await api('GET', '/api/auth/me');
+    await enterApp(me);
+  } catch (_) {
+    showAuth();
+    if (setupToken) openSetup(setupToken);
+    else showLogin();
   }
-  return initial;
 }
 
-function emptyState() {
-  return { version: 1, seq: 0, tickets: [], settings: {}, users: [], currentUserId: null };
+async function enterApp(me) {
+  S.me = me;
+  S.user = me.user;
+  S.permissions = me.permissions;
+  S.dcs = me.dataCentres;
+
+  $('#authView').classList.add('hidden');
+  $('#appView').classList.remove('hidden');
+
+  renderTopbar();
+  renderNav();
+
+  await Promise.all([loadSettings(), loadUsersIfAllowed()]);
+  await navigate('dashboard');
+  startPolling();
 }
 
-function ensureStateDefaults(s) {
-  s.tickets = (s.tickets || []).map((t) => ({ aivaRef: '', aivaTicketId: null, ...t }));
-  s.users = Array.isArray(s.users) ? s.users : [];
-  s.currentUserId = s.currentUserId || null;
-  return s;
+async function logout() {
+  try { await api('POST', '/api/auth/logout', {}); } catch (_) { /* ignore */ }
+  S.me = null; S.user = null; S.permissions = {};
+  $('#loginEmail').value = '';
+  showAuth();
+  showLogin();
 }
 
-/* ---------- Lookup helpers ---------- */
+/* ---------- Shell rendering ---------- */
 
-const SEV_CLASS = { P1: 'sev-p1', P2: 'sev-p2', P3: 'sev-p3', P4: 'sev-p4' };
-const STATUS_CLASS = {
-  New: 'st-new',
-  Acknowledged: 'st-ack',
-  'In Progress': 'st-prog',
-  Resolved: 'st-res',
-  Closed: 'st-closed',
+function renderTopbar() {
+  const u = S.user;
+  $('#userChip').innerHTML = `
+    <span class="user-avatar" aria-hidden="true">${esc(initials(u.name))}</span>
+    <span><strong>${esc(u.name)}</strong> · ${esc(ROLE_LABELS[u.role] || u.role)}</span>`;
+
+  const avail = $('#btnAvailability');
+  if (u.role === 'technician') {
+    avail.classList.remove('hidden');
+    avail.innerHTML = `Availability · <strong>${esc(u.availability.toUpperCase())}</strong>`;
+    avail.classList.toggle('avail-online', u.availability === 'online');
+  } else {
+    avail.classList.add('hidden');
+  }
+
+  const count = S.me.unreadNotifications || 0;
+  $('#notifCount').textContent = count;
+  $('#notifCount').classList.toggle('hidden', count === 0);
+}
+
+const NAV_ITEMS = () => {
+  const isAdmin = S.permissions.isAdmin;
+  const isEngineer = S.permissions.isEngineer;
+  const items = [
+    { section: 'Operations' },
+    { view: 'dashboard', label: 'Dashboard', icon: '▦' },
+    { view: 'tickets', label: 'Tickets', icon: '▤' },
+    ...(isEngineer ? [{ view: 'alarms', label: 'Alarm console', icon: '⚡' }] : []),
+    ...(isAdmin ? [
+      { section: 'Administration' },
+      { view: 'users', label: 'NOC users', icon: '☰' },
+      { view: 'data-centres', label: 'Data centres', icon: '◫' },
+      { view: 'audit', label: 'Audit log', icon: '◷' },
+      { view: 'settings', label: 'Settings', icon: '⚙' },
+    ] : [{ section: 'You' }, { view: 'settings', label: 'Account', icon: '⚙' }]),
+    { view: 'notifications', label: 'Notifications', icon: '✉', badge: S.notifications.unread },
+  ];
+  return items;
 };
 
-const sevClass = (s) => SEV_CLASS[s] || 'sev-p3';
-const statusClass = (s) => STATUS_CLASS[s] || 'st-new';
-
-/* ---------- Rendering ---------- */
-
-function renderAll() {
-  renderUserOptions();
-  renderStats();
-  renderTable();
-  renderDetail();
+function renderNav() {
+  const nav = $('#sideNav');
+  nav.innerHTML = NAV_ITEMS().map((item) => {
+    if (item.section) return `<div class="nav-section">${esc(item.section)}</div>`;
+    return `<button type="button" class="nav-item ${S.view === item.view ? 'active' : ''}" data-view="${item.view}">
+      <span class="nav-icon" aria-hidden="true">${item.icon}</span>${esc(item.label)}
+      ${item.badge ? `<span class="nav-badge">${item.badge}</span>` : ''}
+    </button>`;
+  }).join('');
 }
 
-function renderStats() {
-  const open = state.tickets.filter((t) => !['Resolved', 'Closed'].includes(t.status));
-  const unacknowledged = open.filter((t) => t.status === 'New').length;
-  const p12 = open.filter((t) => t.severity === 'P1' || t.severity === 'P2').length;
-  const breached = open.filter((t) => slaInfo(t).overdue).length;
+/* ---------- Router ---------- */
 
-  const weekAgo = Date.now() - 7 * 24 * 60 * MINUTE;
-  const resolved7 = state.tickets.filter((t) => t.resolvedAt && new Date(t.resolvedAt).getTime() >= weekAgo);
-  const mttr = resolved7.length
-    ? resolved7.reduce((sum, t) => sum + (new Date(t.resolvedAt) - new Date(t.createdAt)), 0) / resolved7.length
-    : null;
-
-  const cards = [
-    {
-      label: 'Open tickets',
-      icon: '▣',
-      value: open.length,
-      hint: `${unacknowledged} awaiting acknowledgement`,
-      tone: '',
-    },
-    {
-      label: 'Active P1 / P2',
-      icon: '⚠',
-      value: p12,
-      hint: p12 ? 'High-severity in queue' : 'No high-severity alerts',
-      tone: p12 ? 'warn' : 'ok',
-    },
-    {
-      label: 'SLA breached',
-      icon: '◷',
-      value: breached,
-      hint: breached ? 'Response or resolve overdue' : 'All SLAs on track',
-      tone: breached ? 'danger' : 'ok',
-    },
-    {
-      label: 'Resolved · 7 days',
-      icon: '✓',
-      value: resolved7.length,
-      hint: mttr ? `Avg MTTR ${fmtDur(mttr)}` : 'No resolutions yet',
-      tone: 'ok',
-    },
-  ];
-
-  $('#stats').innerHTML = cards.map((c) => `
-    <article class="stat ${c.tone}">
-      <div class="stat-top"><span>${esc(c.label)}</span><span class="stat-icon" aria-hidden="true">${c.icon}</span></div>
-      <div class="stat-value">${c.value}</div>
-      <div class="stat-hint">${esc(c.hint)}</div>
-    </article>
-  `).join('');
+async function navigate(view) {
+  S.view = view;
+  $$('.view').forEach((el) => el.classList.add('hidden'));
+  const target = document.getElementById(`view-${view}`);
+  if (target) target.classList.remove('hidden');
+  renderNav();
+  try {
+    if (view === 'dashboard') await renderDashboard();
+    else if (view === 'tickets') await openTicketsView();
+    else if (view === 'alarms') await openAlarmsView();
+    else if (view === 'users') await renderUsersView();
+    else if (view === 'data-centres') await renderDcsView();
+    else if (view === 'audit') await renderAuditView();
+    else if (view === 'settings') await renderSettingsView();
+    else if (view === 'notifications') await renderNotificationsView();
+  } catch (ex) {
+    if (ex.status === 403) toast('You do not have access to that section');
+    else toast(ex.message);
+  }
 }
 
-function visibleTickets() {
-  const query = filters.search.trim().toLowerCase();
+/* ---------- Polling (notifications + alarms) ---------- */
 
-  return state.tickets
-    .filter((t) => {
-      if (filters.status && t.status !== filters.status) return false;
-      if (filters.severity && t.severity !== filters.severity) return false;
-      if (filters.site && t.site !== filters.site) return false;
-
-      if (filters.assignee === '__none') {
-        if (t.assignee) return false;
-      } else if (filters.assignee && t.assignee !== filters.assignee) {
-        return false;
-      }
-
-      if (query) {
-        const haystack = [
-          t.id, t.title, t.system, t.site, t.location, t.assignee, t.reportedBy,
-          t.description, t.team, t.category, t.impact,
-        ].join(' ').toLowerCase();
-        if (!haystack.includes(query)) return false;
-      }
-      return true;
-    })
-    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+function startPolling() {
+  if (S.pollTimer) clearInterval(S.pollTimer);
+  S.pollTimer = setInterval(async () => {
+    if (!S.user) return;
+    try {
+      const n = await api('GET', '/api/notifications');
+      S.notifications = n;
+      S.me.unreadNotifications = n.unread;
+      renderTopbar();
+      if (S.view === 'notifications') renderNotificationList();
+      if (S.view === 'alarms') await loadAlarms({ silent: true });
+    } catch (_) { /* keep polling quiet */ }
+  }, 30000);
 }
 
-function renderTable() {
-  const rows = visibleTickets();
+/* ============================================================
+   Data loaders
+   ============================================================ */
+
+async function loadSettings() {
+  S.settings = await api('GET', '/api/settings');
+}
+
+async function loadUsersIfAllowed() {
+  if (!S.permissions.canManageUsers) return;
+  S.users = await api('GET', '/api/users');
+}
+
+async function refreshDcs() {
+  S.dcs = await api('GET', '/api/data-centres');
+  populateDcSelects();
+}
+
+/* ============================================================
+   Dashboard
+   ============================================================ */
+
+async function renderDashboard() {
+  const data = await api('GET', '/api/dashboard');
+  S.dashboard = data;
+  const isAdmin = S.permissions.isAdmin;
+  const isTech = S.permissions.isTechnician;
+
+  $('#dashTitle').textContent = `Welcome, ${S.user.name.split(' ')[0]}`;
+  $('#dashSub').textContent = isAdmin
+    ? 'System-wide overview across all data centres.'
+    : isTech
+      ? 'Your assigned tickets and availability.'
+      : 'Your data centres, alarms and tickets.';
+
+  const stat = (label, icon, value, hint, tone = '') => `
+    <article class="stat ${tone}">
+      <div class="stat-top"><span>${esc(label)}</span><span class="stat-icon" aria-hidden="true">${icon}</span></div>
+      <div class="stat-value">${value}</div>
+      <div class="stat-hint">${esc(hint)}</div>
+    </article>`;
+
+  let cards = '';
+  let extras = '';
+
+  if (isAdmin) {
+    const t = data.totals;
+    cards = [
+      stat('Total tickets', '▤', t.tickets, `${t.open} open`),
+      stat('Open tickets', '▣', t.open, 'Across all data centres'),
+      stat('Critical P1/P2', '⚠', t.critical, t.critical ? 'High-severity active' : 'No high-severity active', t.critical ? 'warn' : 'ok'),
+      stat('Resolved tickets', '✓', t.resolved, 'Resolved or closed', 'ok'),
+      stat('Active NOC users', '☰', t.users, 'Active accounts'),
+      stat('Technicians online', '◉', `${t.techniciansOnline}/${t.techniciansTotal}`, 'Available for assignment'),
+      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Current monitoring alarms'),
+    ].join('');
+
+    const slaPct = data.sla.compliancePct;
+    extras = `
+      <div class="dash-grid">
+        <section class="dash-card">
+          <div class="dash-card-head"><h2>Tickets by data centre</h2><span class="muted">${data.ticketsByDc.length} sites</span></div>
+          <div class="dash-card-body">
+            <table class="mini-table">
+              <thead><tr><th>Data centre</th><th class="num">Open</th><th class="num">Total</th><th class="num">Alarms</th></tr></thead>
+              <tbody>${data.ticketsByDc.map((dc) => `
+                <tr><td>${esc(dc.name)} <span class="small-note">${esc(dc.code)}</span></td>
+                <td class="num">${dc.open}</td><td class="num">${dc.total}</td><td class="num">${dc.alarms}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="dash-card">
+          <div class="dash-card-head"><h2>SLA performance</h2><span class="muted">${data.sla.resolvedTotal} resolved</span></div>
+          <div class="dash-card-body">
+            <div class="sla-meter">
+              <div class="sla-ring" style="--pct:${slaPct ?? 0}"><span>${slaPct == null ? '–' : `${slaPct}%`}</span></div>
+              <div class="sla-meta">
+                <div><strong>${data.sla.met}</strong> of <strong>${data.sla.resolvedTotal}</strong> resolutions within SLA</div>
+                <div>Average MTTR: <strong>${data.sla.mttrMinutes == null ? '–' : fmtDur(data.sla.mttrMinutes * MINUTE)}</strong></div>
+                <div class="small-note">Measured against the configured SLA policy.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="dash-card">
+          <div class="dash-card-head"><h2>Recent activity</h2></div>
+          <div class="dash-card-body">${activityFeed(data.recentActivity)}</div>
+        </section>
+      </div>`;
+  } else if (S.permissions.isEngineer) {
+    const t = data.totals;
+    cards = [
+      stat('My data centres', '◫', t.dataCentres, 'Authorised sites'),
+      stat('Open tickets', '▣', t.openTickets, 'In my data centres'),
+      stat('Awaiting assignment', '◷', t.unassigned, t.unassigned ? 'Needs a technician' : 'All assigned', t.unassigned ? 'warn' : 'ok'),
+      stat('Critical P1/P2', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok'),
+      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Live monitoring'),
+      stat('Technicians available', '◉', t.availableTechnicians, 'Marked ONLINE'),
+    ].join('');
+
+    extras = `
+      <div class="dash-grid">
+        <section class="dash-card">
+          <div class="dash-card-head"><h2>My data centres</h2></div>
+          <div class="dash-card-body">
+            <table class="mini-table">
+              <thead><tr><th>Data centre</th><th class="num">Alarms</th><th class="num">Open</th><th class="num">Techs online</th></tr></thead>
+              <tbody>${data.dataCentres.map((dc) => `
+                <tr><td>${esc(dc.name)}</td><td class="num">${dc.alarms}</td>
+                <td class="num">${dc.openTickets}</td><td class="num">${dc.availableTechnicians}/${dc.technicians}</td></tr>`).join('')
+                || '<tr><td colspan="4" class="muted">No data centres assigned yet. Ask an administrator.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="dash-card">
+          <div class="dash-card-head"><h2>Recent activity</h2></div>
+          <div class="dash-card-body">${activityFeed(data.recentActivity)}</div>
+        </section>
+      </div>`;
+  } else {
+    const t = data.totals;
+    cards = [
+      stat('My tickets', '▤', t.assigned, 'Assigned to me'),
+      stat('New', '◷', t.new, 'Awaiting acknowledgement', t.new ? 'warn' : ''),
+      stat('Acknowledged', '◔', t.acknowledged, 'Accepted, not started'),
+      stat('In progress', '◑', t.inProgress, 'Being worked on'),
+      stat('Resolved', '✓', t.resolved, 'Resolved or closed', 'ok'),
+      stat('Critical', '⚠', t.critical, 'P1/P2 on my plate', t.critical ? 'warn' : ''),
+    ].join('');
+
+    extras = `
+      <div class="dash-grid">
+        <section class="dash-card">
+          <div class="dash-card-head"><h2>My availability</h2></div>
+          <div class="dash-card-body">
+            <div class="aiva-status-line">
+              <span class="status-dot ${data.availability}">${esc(data.availability.toUpperCase())}</span>
+              <span class="small-note">Set yourself ONLINE when you can take new assignments.</span>
+            </div>
+          </div>
+        </section>
+        <section class="dash-card">
+          <div class="dash-card-head"><h2>My data centres</h2></div>
+          <div class="dash-card-body">
+            ${data.dataCentres.length
+              ? `<div class="check-grid">${data.dataCentres.map((dc) => `<span class="chip">${esc(dc.name)}</span>`).join('')}</div>`
+              : '<p class="muted">No data centre assigned yet. Ask an administrator.</p>'}
+          </div>
+        </section>
+      </div>`;
+  }
+
+  $('#dashContent').innerHTML = `<section class="stats">${cards}</section>${extras}`;
+}
+
+function activityFeed(rows) {
+  if (!rows || !rows.length) return '<p class="muted">No activity yet.</p>';
+  return `<ul class="activity-feed">${rows.map((a) => `
+    <li><span class="af-actor">${esc(a.actor)}</span>
+      <span>${esc(a.ticketNumber ? `${a.ticketNumber} · ` : '')}${esc(a.text)}</span>
+      <span class="af-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span></li>`).join('')}</ul>`;
+}
+
+/* ============================================================
+   Tickets view (existing queue + detail, now API-backed)
+   ============================================================ */
+
+async function openTicketsView() {
+  populateDcSelects();
+  await loadTickets();
+}
+
+async function loadTickets() {
+  const params = new URLSearchParams();
+  if (S.filters.status) params.set('status', S.filters.status);
+  if (S.filters.severity) params.set('severity', S.filters.severity);
+  if (S.filters.site) params.set('dataCentreId', S.filters.site);
+  if (S.filters.assignee) params.set('assigneeId', S.filters.assignee);
+  if (S.filters.search) params.set('search', S.filters.search);
+  S.tickets = await api('GET', `/api/tickets?${params}`);
+  renderTicketTable();
+}
+
+function renderTicketTable() {
+  const rows = S.tickets;
   const breached = rows.filter((t) => slaInfo(t).overdue).length;
-
   $('#queueCount').textContent = `${rows.length} ticket${rows.length === 1 ? '' : 's'}${breached ? ` · ${breached} breached` : ''}`;
 
   $('#ticketRows').innerHTML = rows.map((t) => {
     const sla = slaInfo(t);
-    const { code, city } = splitSite(t.site);
     return `
-      <tr data-id="${esc(t.id)}" class="${t.id === selectedId ? 'selected' : ''}">
+      <tr data-id="${t.id}" class="${S.ticket && S.ticket.id === t.id ? 'selected' : ''}">
         <td>
-          <span class="tid">${esc(t.id)}</span>
+          <span class="tid">${esc(t.number)}</span>
           <span class="tsub" title="${esc(fmtDateTime(t.createdAt))}">${esc(timeAgo(t.createdAt))}</span>
         </td>
         <td><span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span></td>
@@ -351,79 +677,101 @@ function renderTable() {
           <div class="t-system">${esc(t.system)} · ${esc(t.category)}</div>
         </td>
         <td class="dc-cell">
-          <strong>${esc(code)}</strong>${esc(city)}
+          <strong>${esc(t.dataCentreName || '–')}</strong>${esc(t.dataCentreCode || '')}
           ${t.location ? `<br>${esc(t.location)}` : ''}
         </td>
         <td><span class="status ${statusClass(t.status)}">${esc(t.status)}</span></td>
-        <td class="assignee ${t.assignee ? '' : 'unassigned'}">${t.assignee ? esc(t.assignee) : 'Unassigned'}</td>
+        <td class="assignee ${t.assigneeName ? '' : 'unassigned'}">${t.assigneeName ? esc(t.assigneeName) : 'Unassigned'}</td>
         <td><span class="sla ${sla.cls}">${esc(sla.text)}<small>${esc(sla.label)}</small></span></td>
-      </tr>
-    `;
+      </tr>`;
   }).join('');
 
   const isEmpty = rows.length === 0;
   $('#emptyState').classList.toggle('hidden', !isEmpty);
   $('.table-scroll').classList.toggle('hidden', isEmpty);
   if (isEmpty) {
-    $('#emptyState p').textContent = state.tickets.length
-      ? 'No tickets match the current filters.'
-      : 'No tickets yet. Create one or sync alarms from AIVA.';
-    $('#btnClearEmpty').classList.toggle('hidden', state.tickets.length === 0);
+    $('#emptyState p').textContent = 'No tickets match the current filters.';
+  }
+
+  // assignee filter options from loaded tickets
+  const sel = $('#filterAssignee');
+  const current = sel.value;
+  const names = [...new Set(rows.map((t) => t.assigneeName).filter(Boolean))].sort();
+  sel.innerHTML = '<option value="">All assignees</option>' +
+    names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  sel.value = current;
+}
+
+async function selectTicket(id) {
+  try {
+    S.ticket = await api('GET', `/api/tickets/${id}`);
+    renderTicketTable();
+    renderDetail();
+  } catch (ex) {
+    toast(ex.message);
   }
 }
 
 function renderDetail() {
   const panel = $('#detailPanel');
-  const t = getTicket(selectedId);
-
-  if (!t) {
-    panel.classList.add('hidden');
-    panel.innerHTML = '';
-    return;
-  }
-
+  const t = S.ticket;
+  if (!t) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
   panel.classList.remove('hidden');
 
   const sla = slaInfo(t);
-  const policy = SLA[t.severity] || SLA.P3;
+  const policy = (S.settings.sla || {})[t.severity] || { response: 120, resolve: 1440 };
   const pct = sla.pct ?? (sla.total ? Math.min(100, (sla.elapsed / sla.total) * 100) : 0);
   const barClass = sla.overdue ? 'late' : pct > 75 ? 'warn' : '';
 
-  const statusOptions = STATUSES.map((s) => `<option ${s === t.status ? 'selected' : ''}>${s}</option>`).join('');
-  const assigneeOptions = [
-    '<option value="">Unassigned</option>',
-    ...state.users.map((user) => `<option ${user.name === t.assignee ? 'selected' : ''}>${esc(user.name)}</option>`),
-  ].join('');
-
+  const allowedStatuses = S.permissions.isAdmin || S.permissions.isEngineer
+    ? STATUSES
+    : ['New', 'Acknowledged', 'In Progress', 'Resolved'].filter((s) => {
+      const allowed = { New: ['Acknowledged'], Acknowledged: ['In Progress'], 'In Progress': ['Resolved'] };
+      return s === t.status || (allowed[t.status] || []).includes(s);
+    });
+  const statusOptions = allowedStatuses.map((s) => `<option ${s === t.status ? 'selected' : ''}>${s}</option>`).join('');
+  const assignees = t.assignees || [];
   const ageMs = (t.resolvedAt ? new Date(t.resolvedAt) : new Date()) - new Date(t.createdAt);
 
-  const timeline = [...t.activity].reverse().map((a) => `
+  const timeline = (t.activity || []).slice().reverse().map((a) => `
     <li class="${esc(a.type)}">
       <span class="tl-actor">${esc(a.actor)}</span>
       <span class="tl-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
       <span class="tl-text">${esc(a.text)}</span>
       ${a.message ? `<span class="tl-msg">${esc(a.message)}</span>` : ''}
-    </li>
-  `).join('');
+    </li>`).join('');
 
   panel.innerHTML = `
     <div class="detail-head">
       <div class="detail-idbox">
         <span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span>
-        <span class="tid">${esc(t.id)}</span>
+        <span class="tid">${esc(t.number)}</span>
         <span class="status ${statusClass(t.status)}">${esc(t.status)}</span>
       </div>
       <button class="icon-btn" data-action="close-detail" aria-label="Close details" type="button">×</button>
     </div>
 
     <h2>${esc(t.title)}</h2>
-    <div class="detail-site">${esc(t.site)}${t.location ? ` · ${esc(t.location)}` : ''}</div>
+    <div class="detail-site">${esc(t.dataCentreName || '')}${t.location ? ` · ${esc(t.location)}` : ''}</div>
+    ${t.aivaAlarmId ? `<div class="aiva-ref" title="Linked AIVA alarm">${esc(t.aivaAlarmId)}</div>` : ''}
 
-    <div class="detail-actions">
-      <select data-field="status" aria-label="Change status">${statusOptions}</select>
-      <select data-field="assignee" aria-label="Change assignee">${assigneeOptions}</select>
+    <div class="detail-controls" style="margin-top:12px">
+      <div class="row">
+        <select data-field="status" aria-label="Change status">${statusOptions}</select>
+        <select data-field="severity" aria-label="Change priority" ${S.permissions.isAdmin || S.permissions.isEngineer ? '' : 'disabled'}>
+          ${['P1', 'P2', 'P3', 'P4'].map((s) => `<option ${s === t.severity ? 'selected' : ''}>${s}</option>`).join('')}
+        </select>
+      </div>
       <button class="btn primary" data-action="notify" type="button">Notify team</button>
     </div>
+
+    <div class="assignee-chips">
+      ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} <button type="button" data-remove-assignee="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button></span>`).join('')}
+      ${assignees.length ? '' : '<span class="small-note">No technician assigned.</span>'}
+    </div>
+    ${(S.permissions.isAdmin || S.permissions.isEngineer)
+      ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>`
+      : ''}
 
     <div class="sla-card">
       <div class="sla-card-row">
@@ -443,14 +791,20 @@ function renderDetail() {
       <div><dt>Category</dt><dd>${esc(t.category)}</dd></div>
       <div><dt>Source</dt><dd>${esc(t.source)}</dd></div>
       <div><dt>Team</dt><dd>${esc(t.team)}</dd></div>
-      <div><dt>Reported by</dt><dd>${esc(t.reportedBy)}</dd></div>
-      <div><dt>Assignee</dt><dd>${t.assignee ? esc(t.assignee) : 'Unassigned'}</dd></div>
+      <div><dt>Created by</dt><dd>${esc(t.createdByName || '–')}</dd></div>
+      <div><dt>Assignees</dt><dd>${assignees.length ? assignees.map((a) => esc(a.name)).join(', ') : 'Unassigned'}</dd></div>
       <div><dt>Detected</dt><dd>${esc(fmtDateTime(t.detectedAt || t.createdAt))}</dd></div>
       <div><dt>${t.resolvedAt ? 'Time to resolve' : 'Ticket age'}</dt><dd>${esc(fmtDur(ageMs))}</dd></div>
       ${t.impact ? `<div style="grid-column:1/-1"><dt>Impacted services</dt><dd>${esc(t.impact)}</dd></div>` : ''}
     </dl>
 
     <div class="desc-block">${esc(t.description)}</div>
+
+    <h3>Resolution details</h3>
+    <div class="note-box">
+      <textarea id="resolutionNotes" placeholder="Root cause, fix applied, verification…">${esc(t.resolutionNotes || '')}</textarea>
+      <button class="btn small" data-action="save-resolution" type="button">Save resolution details</button>
+    </div>
 
     <h3>Add note</h3>
     <div class="note-box">
@@ -461,73 +815,679 @@ function renderDetail() {
     <h3>Activity</h3>
     <ul class="timeline">${timeline || '<li>No activity yet.</li>'}</ul>
   `;
+
+  // fill "add technician" options for the ticket's data centre
+  if ($('#addAssigneeSelect')) {
+    api('GET', `/api/users/technicians?dataCentreId=${encodeURIComponent(t.dataCentreId)}`)
+      .then((techs) => {
+        const sel = $('#addAssigneeSelect');
+        if (!sel) return;
+        const assigned = new Set(assignees.map((a) => a.id));
+        sel.innerHTML = '<option value="">Add technician…</option>' +
+          techs.filter((tech) => !assigned.has(tech.id))
+            .map((tech) => `<option value="${esc(tech.id)}">${esc(tech.name)} · ${tech.availability.toUpperCase()} · ${tech.activeTickets} active</option>`).join('');
+      }).catch(() => { /* engineers without access see nothing */ });
+  }
 }
 
-/* ---------- Ticket mutations ---------- */
-
-function selectTicket(id) {
-  selectedId = id;
-  renderTable();
-  renderDetail();
+async function patchTicket(payload) {
+  if (!S.ticket) return;
+  try {
+    S.ticket = await api('PATCH', `/api/tickets/${S.ticket.id}`, payload);
+    renderDetail();
+    await loadTickets();
+    toast(`${S.ticket.number} updated`);
+  } catch (ex) {
+    toast(ex.message);
+  }
 }
 
-function changeStatus(ticket, status) {
-  if (ticket.status === status) return;
-  const previous = ticket.status;
-  ticket.status = status;
-  ticket.updatedAt = nowIso();
+/* ============================================================
+   Alarm console
+   ============================================================ */
 
-  if (status === 'Acknowledged' && !ticket.acknowledgedAt) ticket.acknowledgedAt = nowIso();
-  if (status === 'Resolved' || status === 'Closed') {
-    if (!ticket.resolvedAt) ticket.resolvedAt = nowIso();
-  } else {
-    ticket.resolvedAt = null;
+async function openAlarmsView() {
+  const sel = $('#alarmDcSelect');
+  sel.innerHTML = S.dcs.filter((dc) => dc.status === 'active')
+    .map((dc) => `<option value="${esc(dc.id)}">${esc(dc.name)} (${esc(dc.code)})</option>`).join('');
+  if (!S.alarmDcId || !S.dcs.some((dc) => dc.id === S.alarmDcId)) S.alarmDcId = sel.value || '';
+  sel.value = S.alarmDcId;
+  S.alarmSelection.clear();
+  await loadAlarms();
+  await loadAivaStatus();
+}
+
+async function loadAlarms({ silent = false } = {}) {
+  if (!S.alarmDcId) { S.alarms = []; renderAlarms(); return; }
+  if (!silent) $('#alarmRows').innerHTML = '<tr><td colspan="8" class="muted">Loading alarms…</td></tr>';
+  try {
+    S.alarms = await api('GET', `/api/alarms?dataCentreId=${encodeURIComponent(S.alarmDcId)}`);
+    const ids = new Set(S.alarms.map((a) => a.id));
+    for (const id of [...S.alarmSelection]) if (!ids.has(id)) S.alarmSelection.delete(id);
+    renderAlarms();
+  } catch (ex) {
+    if (!silent) {
+      $('#alarmRows').innerHTML = `<tr><td colspan="8" class="muted">${esc(ex.message)}</td></tr>`;
+      $('#alarmEmpty').classList.add('hidden');
+    }
+  }
+}
+
+function renderAlarms() {
+  const rows = S.alarms;
+  $('#alarmCount').textContent = `${rows.length} active alarm${rows.length === 1 ? '' : 's'}`;
+  $('#alarmRows').innerHTML = rows.map((a) => {
+    const tracked = Boolean(a.ticketNumber);
+    const selected = S.alarmSelection.has(a.id);
+    return `
+      <tr data-alarm-id="${esc(a.id)}" class="${tracked ? 'tracked' : ''}">
+        <td class="col-check"><input type="checkbox" class="alarm-check" ${tracked ? 'disabled' : ''} ${selected ? 'checked' : ''} aria-label="Select alarm"></td>
+        <td><span class="sev ${sevClass(a.severity)}">${esc(a.severity)}</span></td>
+        <td>
+          <div class="t-title">${esc(a.description)}</div>
+          <div class="alarm-desc">${esc(a.deviceName)} · ${esc(a.category || 'Other')} · ${esc(a.priority || '')}</div>
+        </td>
+        <td class="dc-cell"><strong>${esc(a.dataCentreName || a.siteName || '–')}</strong>${esc(a.siteId || '')}</td>
+        <td><span class="status ${a.isCleared ? 'st-closed' : 'st-new'}">${a.isCleared ? 'Cleared' : 'Active'}</span></td>
+        <td class="time-cell" title="${esc(fmtDateTime(a.triggeredAt))}">${esc(fmtDateTime(a.triggeredAt))}</td>
+        <td class="time-cell" title="${esc(fmtDateTime(a.lastSeenAt))}">${esc(timeAgo(a.lastSeenAt))}</td>
+        <td>${tracked ? `<span class="tid">${esc(a.ticketNumber)}</span>` : '<span class="small-note">–</span>'}</td>
+      </tr>`;
+  }).join('');
+
+  $('#alarmEmpty').classList.toggle('hidden', rows.length !== 0);
+  $('.alarm-table') && $('.alarm-table').closest('.table-scroll').classList.toggle('hidden', rows.length === 0);
+  updateAlarmSelectionBar();
+}
+
+function updateAlarmSelectionBar() {
+  const count = S.alarmSelection.size;
+  $('#alarmSelectionBar').classList.toggle('hidden', count === 0);
+  $('#alarmSelectionText').textContent = `${count} alarm${count === 1 ? '' : 's'} selected`;
+  $('#btnAlarmCreate').disabled = count === 0;
+}
+
+async function loadAivaStatus() {
+  try {
+    S.aiva = await api('GET', '/api/aiva/status');
+    renderAivaStatus();
+  } catch (_) { /* engineers only */ }
+}
+
+function renderAivaStatus() {
+  const a = S.aiva;
+  const box = $('#alarmSyncStatus');
+  if (!a) { box.innerHTML = ''; return; }
+  const sync = S.alarmDcId ? (a.lastByDc || {})[S.alarmDcId] : null;
+  const last = sync && sync.at ? sync.at : a.lastSyncAt;
+  box.innerHTML = `
+    <span class="sync-pill ${a.hasToken ? (a.lastError ? 'bad' : 'ok') : 'idle'}">
+      ${a.hasToken ? (a.lastError ? '● AIVA connection error' : '● AIVA connected') : '● AIVA token not configured'}
+    </span>
+    <span>Last sync: ${last ? `${esc(fmtDateTime(last))} (${esc(timeAgo(last))})` : 'never'}</span>
+    <span>Auto-sync: ${a.autoSync ? `every ${a.intervalSeconds}s` : 'off'}</span>
+    ${sync && sync.error ? `<span class="sync-pill bad" title="${esc(sync.error)}">${esc(sync.error.slice(0, 90))}</span>` : ''}
+    ${!sync || !sync.at ? `<span class="sync-pill idle">This site has not synced yet</span>` : ''}`;
+}
+
+async function alarmSync() {
+  const btn = $('#btnAlarmRefresh');
+  btn.disabled = true;
+  btn.textContent = '↻ Syncing…';
+  try {
+    const result = await api('POST', '/api/alarms/sync', {});
+    await loadAlarms();
+    await loadAivaStatus();
+    if (result.ok) toast(`Sync complete · ${result.total} alarm(s) from AIVA`);
+    else toast(`Sync: ${result.error || 'failed'}`);
+  } catch (ex) {
+    toast(ex.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '↻ Refresh alarms';
+  }
+}
+
+async function openAssignModal() {
+  const ids = [...S.alarmSelection];
+  const alarms = S.alarms.filter((a) => ids.includes(a.id));
+  $('#assignSub').textContent = `${alarms.length} alarm(s) at ${S.dcs.find((d) => d.id === S.alarmDcId)?.name || 'the selected data centre'}.`;
+
+  $('#assignAlarmList').innerHTML = alarms.map((a) => `
+    <div class="assign-alarm">
+      <span class="sev ${sevClass(a.severity)}">${esc(a.severity)}</span>
+      <div class="aa-main">
+        <div class="aa-title">${esc(a.description)}</div>
+        <div class="aa-meta">${esc(a.deviceName)} · first detected ${esc(fmtDateTime(a.triggeredAt))}</div>
+      </div>
+    </div>`).join('');
+
+  $('#assignTechList').innerHTML = '<div class="assign-empty">Loading technicians…</div>';
+  openModal('modalAssign');
+
+  try {
+    const techs = await api('GET', `/api/users/technicians?dataCentreId=${encodeURIComponent(S.alarmDcId)}`);
+    S.modalTechs = techs;
+    $('#assignTechList').innerHTML = techs.length
+      ? techs.map((tech) => {
+        const offline = tech.availability !== 'online';
+        return `
+          <label class="assign-tech ${offline ? 'offline' : ''}">
+            <input type="checkbox" class="assign-tech-check" value="${esc(tech.id)}" ${offline ? 'disabled' : ''} />
+            <span class="user-avatar" aria-hidden="true">${esc(initials(tech.name))}</span>
+            <span class="at-main">
+              <span class="at-name">${esc(tech.name)}</span>
+              <span class="at-meta">${esc(tech.email)} · <span class="status-dot ${tech.availability}">${esc(tech.availability.toUpperCase())}</span></span>
+            </span>
+            <span class="at-load">${tech.activeTickets} active ticket(s)</span>
+          </label>`;
+      }).join('')
+      : '<div class="assign-empty">No technicians are assigned to this data centre yet.</div>';
+  } catch (ex) {
+    $('#assignTechList').innerHTML = `<div class="assign-empty">${esc(ex.message)}</div>`;
+  }
+}
+
+async function confirmAssign() {
+  const technicianIds = $$('.assign-tech-check:checked').map((c) => c.value);
+  if (!technicianIds.length) return toast('Select at least one technician');
+  const btn = $('#btnAssignConfirm');
+  btn.disabled = true;
+  try {
+    const result = await api('POST', '/api/tickets/from-alarms', {
+      dataCentreId: S.alarmDcId,
+      alarmIds: [...S.alarmSelection],
+      technicianIds,
+    });
+    closeModal('modalAssign');
+    S.alarmSelection.clear();
+    await loadAlarms();
+    await loadTickets().catch(() => {});
+    const skipped = result.skipped.length ? ` · ${result.skipped.length} skipped` : '';
+    toast(`${result.created.length} ticket(s) created${skipped}`);
+  } catch (ex) {
+    toast(ex.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ============================================================
+   Users administration
+   ============================================================ */
+
+async function renderUsersView() {
+  populateDcSelects();
+  S.users = await api('GET', '/api/users');
+  renderUsersTable();
+}
+
+function roleChip(role) {
+  return `<span class="chip chip-role-${esc(role)}">${esc(ROLE_LABELS[role] || role)}</span>`;
+}
+
+function renderUsersTable() {
+  const f = S.userFilters;
+  const rows = S.users.filter((u) => {
+    if (f.role && u.role !== f.role) return false;
+    if (f.dc && !u.dataCentreIds.includes(f.dc)) return false;
+    if (f.search) {
+      const q = f.search.toLowerCase();
+      if (!`${u.name} ${u.email}`.toLowerCase().includes(q)) return false;
+    }
+    return true;
+  });
+
+  $('#userCount').textContent = `${rows.length} user${rows.length === 1 ? '' : 's'}`;
+  $('#userRows').innerHTML = rows.map((u) => {
+    const dcs = u.dataCentreIds.map((id) => S.dcs.find((d) => d.id === id)?.name || id);
+    return `
+      <tr data-user-id="${esc(u.id)}">
+        <td>
+          <div style="display:flex;align-items:center;gap:9px">
+            <span class="user-avatar" aria-hidden="true">${esc(initials(u.name))}</span>
+            <strong>${esc(u.name)}</strong>
+          </div>
+        </td>
+        <td class="mono" style="font-size:11.5px">${esc(u.email)}</td>
+        <td>${roleChip(u.role)}</td>
+        <td>${dcs.length ? dcs.map((d) => `<span class="chip">${esc(d)}</span>`).join('') : '<span class="small-note">–</span>'}</td>
+        <td>${u.role === 'technician' ? `<span class="status-dot ${u.availability}">${esc(u.availability.toUpperCase())}</span>` : '<span class="small-note">n/a</span>'}</td>
+        <td>
+          ${u.active ? '<span class="chip chip-role-technician">Active</span>' : '<span class="chip chip-inactive">Inactive</span>'}
+          ${u.mustSetup ? '<span class="chip">Setup pending</span>' : ''}
+        </td>
+        <td class="small-note">${esc(u.lastLoginAt ? timeAgo(u.lastLoginAt) : 'never')}</td>
+        <td>
+          <div class="row-actions">
+            <button class="btn small ghost" data-user-action="edit" type="button">Edit</button>
+            <button class="btn small ghost" data-user-action="reset" type="button">Reset access</button>
+            <button class="btn small ghost" data-user-action="${u.active ? 'deactivate' : 'activate'}" type="button">${u.active ? 'Deactivate' : 'Activate'}</button>
+            <button class="btn small ghost" data-user-action="remove" type="button">Remove</button>
+          </div>
+        </td>
+      </tr>`;
+  }).join('') || '<tr><td colspan="8" class="muted" style="padding:20px">No users match.</td></tr>';
+}
+
+function openUserModal(user) {
+  $('#formUser').reset();
+  $('#uId').value = user ? user.id : '';
+  $('#userModalTitle').textContent = user ? `Edit ${user.name}` : 'Add user';
+  $('#uName').value = user ? user.name : '';
+  $('#uEmail').value = user ? user.email : '';
+  $('#uRole').value = user ? user.role : 'technician';
+  $('#uAvailability').value = user ? user.availability : 'offline';
+  $$('#uRole .admin-only-option').forEach((opt) => { opt.disabled = !S.permissions.isSuperAdmin; });
+
+  const selected = new Set(user ? user.dataCentreIds : []);
+  $('#uDcList').innerHTML = S.dcs.map((dc) => `
+    <label class="check-pill ${selected.has(dc.id) ? 'checked' : ''}">
+      <input type="checkbox" class="u-dc-check" value="${esc(dc.id)}" ${selected.has(dc.id) ? 'checked' : ''} />
+      ${esc(dc.name)}
+    </label>`).join('') || '<span class="small-note">No data centres exist yet.</span>';
+
+  $('#uSubmit').textContent = user ? 'Save changes' : 'Create user & setup link';
+  openModal('modalUser');
+}
+
+async function submitUserForm(e) {
+  e.preventDefault();
+  const id = $('#uId').value;
+  const payload = {
+    name: $('#uName').value.trim(),
+    email: $('#uEmail').value.trim(),
+    role: $('#uRole').value,
+    availability: $('#uAvailability').value,
+    dataCentreIds: $$('.u-dc-check:checked').map((c) => c.value),
+  };
+  if (!payload.name || !payload.email) return toast('Name and email are required');
+  try {
+    if (id) {
+      const updated = await api('PATCH', `/api/users/${id}`, payload);
+      S.users = S.users.map((u) => (u.id === updated.id ? updated : u));
+      closeModal('modalUser');
+      renderUsersTable();
+      toast(`${updated.name} updated`);
+    } else {
+      const result = await api('POST', '/api/users', payload);
+      S.users.push(result.user);
+      closeModal('modalUser');
+      renderUsersTable();
+      showTokenModal(result.user, result.setupLink);
+    }
+  } catch (ex) {
+    toast(ex.message);
+  }
+}
+
+function showTokenModal(user, setupLink) {
+  $('#tokenTarget').innerHTML = `
+    <div class="ns-title">${esc(user.name)} · ${roleChip(user.role)}</div>
+    <div>${esc(user.email)}</div>
+    <div class="small-note" style="margin-top:4px">Send this link privately. The user sets their own password.</div>`;
+  $('#tokenLink').value = `${location.origin}${setupLink}`;
+  openModal('modalToken');
+}
+
+async function userRowAction(userId, action) {
+  const user = S.users.find((u) => u.id === userId);
+  if (!user) return;
+
+  if (action === 'edit') return openUserModal(user);
+
+  if (action === 'reset') {
+    if (!confirm(`Reset access for ${user.name}? Their current password and sessions will stop working.`)) return;
+    try {
+      const result = await api('POST', `/api/users/${userId}/reset-access`, {});
+      showTokenModal(user, result.setupLink);
+      S.users = await api('GET', '/api/users');
+      renderUsersTable();
+    } catch (ex) { toast(ex.message); }
+    return;
   }
 
-  ticket.activity.push(act(nowIso(), currentTech(), 'status', `Status changed ${previous} → ${status}`));
-  saveState();
-  renderAll();
-  toast(`${ticket.id} → ${status}`);
+  if (action === 'deactivate' || action === 'activate') {
+    try {
+      const updated = await api('PATCH', `/api/users/${userId}`, { active: action === 'activate' });
+      S.users = S.users.map((u) => (u.id === updated.id ? updated : u));
+      renderUsersTable();
+      toast(`${updated.name} ${updated.active ? 'activated' : 'deactivated'}`);
+    } catch (ex) { toast(ex.message); }
+    return;
+  }
+
+  if (action === 'remove') {
+    if (!confirm(`Remove ${user.name}? If they have ticket history they will be deactivated instead.`)) return;
+    try {
+      const result = await api('DELETE', `/api/users/${userId}`);
+      S.users = await api('GET', '/api/users');
+      renderUsersTable();
+      toast(result.deleted ? `${user.name} removed` : `${user.name} deactivated (has ticket history)`);
+    } catch (ex) { toast(ex.message); }
+  }
 }
 
-function changeAssignee(ticket, name) {
-  const previous = ticket.assignee;
-  if (previous === (name || null)) return;
-  ticket.assignee = name || null;
-  ticket.updatedAt = nowIso();
-  ticket.activity.push(act(
-    nowIso(),
-    currentTech(),
-    'status',
-    name ? `Assigned to ${name}` : 'Unassigned'
-  ));
-  saveState();
-  renderAll();
-  toast(name ? `${ticket.id} assigned to ${name}` : `${ticket.id} unassigned`);
+/* ============================================================
+   Data centre administration
+   ============================================================ */
+
+async function renderDcsView() {
+  await refreshDcs();
+  $('#dcCount').textContent = `${S.dcs.length} site${S.dcs.length === 1 ? '' : 's'}`;
+  $('#dcRows').innerHTML = S.dcs.map((dc) => `
+    <tr data-dc-id="${esc(dc.id)}">
+      <td class="tid">${esc(dc.code)}</td>
+      <td><strong>${esc(dc.name)}</strong></td>
+      <td class="dc-cell">${esc(dc.location || '–')}</td>
+      <td>${dc.engineers}</td>
+      <td>${dc.techniciansOnline}/${dc.technicians} <span class="small-note">online</span></td>
+      <td>${dc.openTickets}</td>
+      <td>${dc.activeAlarms}</td>
+      <td>${dc.aivaMapped ? `<span class="chip chip-role-technician">${esc(dc.aivaSiteId)}</span>` : '<span class="chip chip-inactive">not mapped</span>'}</td>
+      <td>${dc.status === 'active' ? '<span class="chip chip-role-technician">Active</span>' : '<span class="chip chip-inactive">Inactive</span>'}</td>
+      <td>
+        <div class="row-actions">
+          <button class="btn small ghost" data-dc-action="edit" type="button">Edit</button>
+          <button class="btn small ghost" data-dc-action="delete" type="button">Delete</button>
+        </div>
+      </td>
+    </tr>`).join('');
 }
 
-function addNote(ticket, text) {
-  ticket.activity.push(act(nowIso(), currentTech(), 'note', text));
-  ticket.updatedAt = nowIso();
-  saveState();
-  renderAll();
-  toast('Note added');
+function openDcModal(dc) {
+  $('#formDc').reset();
+  $('#dcId').value = dc ? dc.id : '';
+  $('#dcModalTitle').textContent = dc ? `Edit ${dc.name}` : 'Add data centre';
+  $('#dcName').value = dc ? dc.name : '';
+  $('#dcCode').value = dc ? dc.code : '';
+  $('#dcLocation').value = dc ? dc.location : '';
+  $('#dcAivaSite').value = dc ? dc.aivaSiteId : '';
+  $('#dcDescription').value = dc ? dc.description : '';
+  $('#dcStatus').value = dc ? dc.status : 'active';
+  openModal('modalDc');
 }
 
-/* ---------- New ticket ---------- */
+async function submitDcForm(e) {
+  e.preventDefault();
+  const id = $('#dcId').value;
+  const payload = {
+    name: $('#dcName').value.trim(),
+    code: $('#dcCode').value.trim(),
+    location: $('#dcLocation').value.trim(),
+    description: $('#dcDescription').value.trim(),
+    status: $('#dcStatus').value,
+    aivaSiteId: $('#dcAivaSite').value.trim(),
+  };
+  if (!payload.name) return toast('A name is required');
+  try {
+    if (id) await api('PATCH', `/api/data-centres/${id}`, payload);
+    else await api('POST', '/api/data-centres', payload);
+    closeModal('modalDc');
+    await renderDcsView();
+    toast(`Data centre ${id ? 'updated' : 'created'}`);
+  } catch (ex) {
+    toast(ex.message);
+  }
+}
 
-function initFormOptions() {
-  $('#fTeam').innerHTML = Object.keys(TEAMS).map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+async function dcRowAction(dcId, action) {
+  const dc = S.dcs.find((d) => d.id === dcId);
+  if (!dc) return;
+  if (action === 'edit') return openDcModal(dc);
+  if (action === 'delete') {
+    if (!confirm(`Delete ${dc.name}? This is only possible when nothing references it.`)) return;
+    try {
+      await api('DELETE', `/api/data-centres/${dcId}`);
+      await renderDcsView();
+      toast(`${dc.name} deleted`);
+    } catch (ex) { toast(ex.message); }
+  }
+}
 
-  $('#systemSuggestions').innerHTML = SYSTEMS.map((s) => `<option value="${esc(s)}"></option>`).join('');
+/* ============================================================
+   Audit log
+   ============================================================ */
+
+async function renderAuditView() {
+  const params = new URLSearchParams();
+  const q = $('#auditSearch').value.trim();
+  const entity = $('#auditEntityFilter').value;
+  if (q) params.set('action', q);
+  if (entity) params.set('entity', entity);
+  S.audit = await api('GET', `/api/audit?${params}`);
+  $('#auditCount').textContent = `${S.audit.length} entries`;
+  $('#auditRows').innerHTML = S.audit.map((a) => `
+    <tr>
+      <td class="mono" style="font-size:11px;white-space:nowrap">${esc(fmtDateTime(a.ts))}</td>
+      <td>${esc(a.actor || '–')}</td>
+      <td><span class="chip">${esc(a.action)}</span></td>
+      <td>${esc(a.entity || '–')}${a.entityId ? ` <span class="small-note">${esc(a.entityId)}</span>` : ''}</td>
+      <td class="small-note" style="max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.details || '')}">${esc(a.details || '–')}</td>
+      <td class="mono small-note">${esc(a.ip || '–')}</td>
+    </tr>`).join('') || '<tr><td colspan="6" class="muted" style="padding:20px">No entries.</td></tr>';
+}
+
+/* ============================================================
+   Settings
+   ============================================================ */
+
+async function renderSettingsView() {
+  const isAdmin = S.permissions.isAdmin;
+  $$('.settings-card').forEach((card) => {
+    const adminOnly = card.dataset.adminOnly === 'true';
+    if (adminOnly) card.classList.toggle('hidden', !isAdmin);
+  });
+  $('#accountSummary').textContent = `${S.user.name} · ${S.user.email} · ${ROLE_LABELS[S.user.role]}`;
+
+  await loadSettings();
+
+  if (isAdmin) {
+    await loadAivaSettings();
+    renderSlaEditor();
+  }
+}
+
+async function loadAivaSettings() {
+  try {
+    const a = await api('GET', '/api/aiva/settings');
+    S.aiva = a;
+    $('#aivaGateway').value = a.gatewayUrl || '';
+    $('#aivaClientId').value = a.clientId || '';
+    $('#aivaInterval').value = a.intervalSeconds || 120;
+    $('#aivaAutoSync').checked = Boolean(a.autoSync);
+    $('#aivaToken').value = '';
+    $('#aivaTokenState').textContent = a.hasToken ? '(token configured)' : '(no token yet)';
+    renderAivaSettingsStatus();
+  } catch (ex) { toast(ex.message); }
+}
+
+function renderAivaSettingsStatus() {
+  const a = S.aiva;
+  if (!a) return;
+  $('#aivaStatusBox').innerHTML = `
+    <div class="aiva-status-line">
+      <span class="sync-pill ${a.hasToken ? (a.lastError ? 'bad' : 'ok') : 'idle'}">
+        ${a.hasToken ? (a.lastError ? '● connection error' : '● configured') : '● no token'}
+      </span>
+      <span>Last sync: ${a.lastSyncAt ? `${esc(fmtDateTime(a.lastSyncAt))} (${esc(timeAgo(a.lastSyncAt))})` : 'never'}</span>
+      <span>Auto-sync: ${a.autoSync ? `every ${a.intervalSeconds}s` : 'off'}</span>
+    </div>
+    ${a.lastError ? `<div class="aiva-status-line"><span class="bad">${esc(a.lastError)}</span></div>` : ''}`;
+}
+
+function renderSlaEditor() {
+  const sla = S.settings.sla || {};
+  $('#slaEditor').innerHTML = `
+    <table class="sla-table">
+      <thead><tr><th>Severity</th><th>Response (min)</th><th>Resolve (min)</th></tr></thead>
+      <tbody>
+        ${['P1', 'P2', 'P3', 'P4'].map((sev) => `
+          <tr>
+            <td><span class="sev ${sevClass(sev)}">${sev}</span></td>
+            <td><input type="number" min="1" id="sla-${sev}-response" value="${sla[sev]?.response ?? ''}" /></td>
+            <td><input type="number" min="1" id="sla-${sev}-resolve" value="${sla[sev]?.resolve ?? ''}" /></td>
+          </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
+async function saveSla() {
+  const sla = {};
+  for (const sev of ['P1', 'P2', 'P3', 'P4']) {
+    sla[sev] = {
+      response: Number($(`#sla-${sev}-response`).value),
+      resolve: Number($(`#sla-${sev}-resolve`).value),
+    };
+  }
+  try {
+    const result = await api('PUT', '/api/settings/sla', sla);
+    S.settings.sla = result.sla;
+    toast('SLA policy saved');
+  } catch (ex) { toast(ex.message); }
+}
+
+async function saveAivaSettings() {
+  const payload = {
+    gatewayUrl: $('#aivaGateway').value.trim(),
+    clientId: $('#aivaClientId').value.trim(),
+    intervalSeconds: Number($('#aivaInterval').value) || 120,
+    autoSync: $('#aivaAutoSync').checked,
+  };
+  const token = $('#aivaToken').value.trim();
+  if (token) payload.token = token;
+  if ($('#aivaClearToken') && $('#aivaClearToken').checked) payload.clearToken = true;
+  try {
+    S.aiva = await api('PUT', '/api/aiva/settings', payload);
+    $('#aivaToken').value = '';
+    if ($('#aivaClearToken')) $('#aivaClearToken').checked = false;
+    $('#aivaTokenState').textContent = S.aiva.hasToken ? '(token configured)' : '(no token yet)';
+    renderAivaSettingsStatus();
+    toast('AIVA settings saved');
+  } catch (ex) { toast(ex.message); }
+}
+
+async function aivaSyncNow() {
+  try {
+    const result = await api('POST', '/api/alarms/sync', {});
+    await loadAivaSettings();
+    toast(result.ok ? `AIVA sync complete · ${result.total} alarm(s)` : `AIVA sync: ${result.error || 'failed'}`);
+  } catch (ex) { toast(ex.message); }
+}
+
+async function importAivaJson(file) {
+  try {
+    const payload = JSON.parse(await file.text());
+    const dc = S.dcs.find((d) => d.id === S.alarmDcId);
+    const result = await api('POST', '/api/alarms/import', { payload, dataCentreId: dc ? dc.id : undefined });
+    toast(`Imported ${result.imported} alarm(s) from JSON`);
+  } catch (ex) {
+    toast(`Import failed: ${ex.message}`);
+  }
+}
+
+/* ---------- Legacy local ticket import ---------- */
+
+const LEGACY_KEY = 'nocdesk.v1';
+
+function legacyState() {
+  try {
+    const raw = localStorage.getItem(LEGACY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.tickets)) return parsed;
+  } catch (_) { /* ignore */ }
+  return null;
+}
+
+function openLegacyImport() {
+  const legacy = legacyState();
+  if (!legacy || !legacy.tickets.length) {
+    toast('No tickets from the old version were found in this browser');
+    return;
+  }
+  $('#legacySummary').innerHTML = `
+    <div class="ns-title">${legacy.tickets.length} ticket(s) found in this browser</div>
+    <div>Saved under <span class="mono">${LEGACY_KEY}</span>. They will be imported with their status, timestamps and assignee names where possible.</div>`;
+  $('#legacyDc').innerHTML = S.dcs.map((dc) => `<option value="${esc(dc.id)}">${esc(dc.name)}</option>`).join('');
+  openModal('modalLegacy');
+}
+
+async function confirmLegacyImport() {
+  const legacy = legacyState();
+  if (!legacy) return;
+  try {
+    const result = await api('POST', '/api/tickets/import', {
+      tickets: legacy.tickets,
+      fallbackDataCentreId: $('#legacyDc').value,
+    });
+    closeModal('modalLegacy');
+    toast(`${result.created} ticket(s) imported${result.skipped ? `, ${result.skipped} skipped` : ''}`);
+    await loadTickets().catch(() => {});
+  } catch (ex) { toast(ex.message); }
+}
+
+/* ============================================================
+   Notifications
+   ============================================================ */
+
+async function renderNotificationsView() {
+  const data = await api('GET', '/api/notifications');
+  S.notifications = data;
+  S.me.unreadNotifications = data.unread;
+  renderTopbar();
+  renderNotificationList();
+}
+
+function renderNotificationList() {
+  const items = S.notifications.items || [];
+  $('#notificationList').innerHTML = items.length
+    ? items.map((n) => `
+      <div class="notification-item ${n.readAt ? '' : 'unread'}" data-notif-id="${n.id}">
+        <span class="ni-icon" aria-hidden="true">${n.type === 'assignment' ? '◈' : n.type === 'notify' ? '✉' : '●'}</span>
+        <div class="ni-main">
+          <div class="ni-title">${esc(n.title)}</div>
+          <div class="ni-body">${esc(n.body || '')}</div>
+        </div>
+        <span class="ni-time">${esc(timeAgo(n.ts))}</span>
+      </div>`).join('')
+    : '<div class="notification-empty">You have no notifications yet. Assignments and updates will appear here.</div>';
+}
+
+/* ============================================================
+   New ticket modal (existing form, API-backed)
+   ============================================================ */
+
+function populateDcSelects() {
+  const options = S.dcs.map((dc) => `<option value="${esc(dc.id)}">${esc(dc.name)} (${esc(dc.code)})</option>`).join('');
+
+  const fSite = $('#fSite');
+  if (fSite) { const v = fSite.value; fSite.innerHTML = '<option value="">Select data centre…</option>' + options; fSite.value = v; }
+
+  const filterSite = $('#filterSite');
+  if (filterSite) { const v = filterSite.value; filterSite.innerHTML = '<option value="">All data centres</option>' + options; filterSite.value = v; }
+
+  const userDcFilter = $('#userDcFilter');
+  if (userDcFilter) { const v = userDcFilter.value; userDcFilter.innerHTML = '<option value="">All data centres</option>' + options; userDcFilter.value = v; }
+}
+
+async function refreshFormAssignees() {
+  const dcId = $('#fSite').value;
+  const sel = $('#fAssignee');
+  sel.innerHTML = '<option value="">Unassigned</option>';
+  if (!dcId) return;
+  try {
+    const techs = await api('GET', `/api/users/technicians?dataCentreId=${encodeURIComponent(dcId)}`);
+    sel.innerHTML += techs.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} · ${t.availability.toUpperCase()} · ${t.activeTickets} active</option>`).join('');
+  } catch (_) { /* no access - engineer can't create outside his DCs anyway */ }
 }
 
 function resetNewForm() {
   $('#formNew').reset();
   $('#fDetectedAt').value = toLocalInput(new Date());
-  const onShift = state.users.find((u) => u.id === state.currentUserId);
-  $('#fReportedBy').value = onShift ? onShift.name : '';
-  $('#fAssignee').value = '';
+  $('#fReportedBy').value = S.user ? S.user.name : '';
+  $('#fReportedBy').readOnly = true;
+  $('#fAssignee').innerHTML = '<option value="">Unassigned</option>';
   $('#fTeam').value = 'NOC Team';
   $$('#formNew .invalid').forEach((el) => el.classList.remove('invalid'));
 }
@@ -537,84 +1497,63 @@ function markInvalid(selector) {
   if (el) el.classList.add('invalid');
 }
 
-function submitNewTicket(event) {
+async function submitNewTicket(event) {
   event.preventDefault();
-
   const title = $('#fTitle').value.trim();
   const system = $('#fSystem').value.trim();
-  const site = $('#fSite').value;
+  const dataCentreId = $('#fSite').value;
   const description = $('#fDescription').value.trim();
-
-  if (!title || !system || !site || !description) {
+  if (!title || !system || !dataCentreId || !description) {
     if (!title) markInvalid('#fTitle');
     if (!system) markInvalid('#fSystem');
-    if (!site) markInvalid('#fSite');
+    if (!dataCentreId) markInvalid('#fSite');
     if (!description) markInvalid('#fDescription');
-    toast('Fill in the required fields (title, system, site, details)');
+    toast('Fill in the required fields (title, system, data centre, details)');
     return;
   }
-
   const detectedValue = $('#fDetectedAt').value;
-  const detected = detectedValue ? new Date(detectedValue) : new Date();
-  const createdAt = detected.toISOString();
-  const reportedBy = $('#fReportedBy').value.trim() || currentTech();
-
-  state.seq += 1;
-  const id = `NOC-${new Date().getFullYear()}-${String(state.seq).padStart(4, '0')}`;
-  const severity = document.querySelector('input[name="severity"]:checked')?.value || 'P1';
-  const notify = $('#fNotify').checked;
-
-  const ticket = {
-    id,
+  const payload = {
     title,
     system,
-    category: $('#fCategory').value,
-    site,
-    location: $('#fLocation').value.trim(),
-    severity,
-    source: $('#fSource').value,
+    dataCentreId,
     description,
+    category: $('#fCategory').value,
+    location: $('#fLocation').value.trim(),
+    severity: document.querySelector('input[name="severity"]:checked')?.value || 'P1',
+    source: $('#fSource').value,
     impact: $('#fImpact').value.trim(),
-    reportedBy,
     team: $('#fTeam').value,
-    assignee: $('#fAssignee').value || null,
-    status: 'New',
-    createdAt,
-    detectedAt: createdAt,
-    updatedAt: nowIso(),
-    acknowledgedAt: null,
-    resolvedAt: null,
-    activity: [act(nowIso(), reportedBy, 'create', `Ticket created from ${$('#fSource').value.toLowerCase()}`)],
-    notifications: [],
+    assigneeIds: $('#fAssignee').value ? [$('#fAssignee').value] : [],
+    detectedAt: detectedValue ? new Date(detectedValue).toISOString() : undefined,
   };
-
-  state.tickets.push(ticket);
-  saveState();
-
-  resetNewForm();
-  closeModal('modalNew');
-  renderAll();
-
-  selectTicket(id);
-  if (notify) {
-    openNotify(id);
-  } else {
-    toast(`Ticket ${id} created`);
+  const notifyOnCreate = $('#fNotify').checked;
+  try {
+    const ticket = await api('POST', '/api/tickets', payload);
+    resetNewForm();
+    closeModal('modalNew');
+    await loadTickets();
+    S.ticket = ticket;
+    renderTicketTable();
+    renderDetail();
+    if (notifyOnCreate) openNotify(ticket.id);
+    else toast(`Ticket ${ticket.number} created`);
+  } catch (ex) {
+    toast(ex.message);
   }
 }
 
-/* ---------- Notify team ---------- */
+/* ---------- Notify modal (kept) ---------- */
 
 function buildNotifyMessage(t) {
-  const site = t.site.replace(' · ', ' – ');
+  const site = (t.dataCentreName || '').replace(' · ', ' – ');
   return [
     `[${t.severity}] ${t.title}`,
     '',
-    `Ticket:      ${t.id}`,
+    `Ticket:      ${t.number}`,
     `Site:        ${site}${t.location ? ` · ${t.location}` : ''}`,
     `System:      ${t.system} (${t.category})`,
     `Detected:    ${fmtDateTime(t.detectedAt || t.createdAt)}`,
-    `Reported by: ${t.reportedBy}`,
+    `Created by:  ${t.createdByName || S.user.name}`,
     `Impact:      ${t.impact || 'Under assessment'}`,
     '',
     'Details:',
@@ -624,319 +1563,147 @@ function buildNotifyMessage(t) {
   ].join('\n');
 }
 
-function openNotify(id) {
-  const t = getTicket(id);
+function openNotify(ticketId) {
+  const t = S.ticket && S.ticket.id === ticketId ? S.ticket : S.tickets.find((x) => x.id === ticketId);
   if (!t) return;
-
-  notifyTicketId = id;
+  S.notifyTicket = t;
   $('#nMessage').value = buildNotifyMessage(t);
   $('#notifySummary').innerHTML = `
-    <div class="ns-title">${esc(t.id)} · <span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span> ${esc(t.title)}</div>
-    <div>${esc(t.site)}${t.location ? ` · ${esc(t.location)}` : ''}</div>
-    <div>Team: <strong>${esc(t.team)}</strong> · ${esc(TEAMS[t.team]?.desc || '')}</div>
-  `;
+    <div class="ns-title">${esc(t.number)} · <span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span> ${esc(t.title)}</div>
+    <div>${esc(t.dataCentreName || '')}${t.location ? ` · ${esc(t.location)}` : ''}</div>
+    <div>Team: <strong>${esc(t.team)}</strong> · ${esc(TEAMS[t.team]?.desc || '')}</div>`;
   openModal('modalNotify');
 }
 
-function sendNotify() {
-  const t = getTicket(notifyTicketId);
+async function sendNotify() {
+  const t = S.notifyTicket;
   if (!t) return;
-
   const channels = $$('.nChannel:checked').map((c) => c.value);
   if (!channels.length) return toast('Select at least one channel');
-
   const message = $('#nMessage').value.trim();
   if (!message) return toast('The notification message is empty');
-
-  t.notifications.push({ ts: nowIso(), channels, team: t.team, message });
-  t.activity.push(act(nowIso(), currentTech(), 'notify', `Notified ${t.team} via ${channels.join(', ')}`, message));
-  t.updatedAt = nowIso();
-  saveState();
-
-  closeModal('modalNotify');
-  renderAll();
-  toast(`Notification queued to ${t.team} via ${channels.join(', ')}`);
-}
-
-async function copyText(text) {
   try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch (err) {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.appendChild(area);
-    area.select();
-    let ok = false;
-    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-    area.remove();
-    return ok;
-  }
-}
-
-/* ---------- Modals & toast ---------- */
-
-function openModal(id) {
-  const modal = document.getElementById(id);
-  if (!modal) return;
-  modal.classList.remove('hidden');
-  document.body.classList.add('modal-open');
-  const focusable = modal.querySelector('input:not([type="hidden"]), select, textarea, button');
-  if (focusable) setTimeout(() => focusable.focus(), 0);
-}
-
-function closeModal(id) {
-  const modal = document.getElementById(id);
-  if (!modal) return;
-  modal.classList.add('hidden');
-  if (!$('.modal-backdrop:not(.hidden)')) document.body.classList.remove('modal-open');
-}
-
-let toastTimer = null;
-function toast(message) {
-  const el = $('#toast');
-  el.textContent = message;
-  el.classList.remove('hidden');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3400);
-}
-
-/* ---------- Import / export ---------- */
-
-function exportData() {
-  const snapshot = JSON.parse(JSON.stringify(state));
-  const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `noc-desk-export-${new Date().toISOString().slice(0, 10)}.json`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  toast('Tickets exported');
-}
-
-function importData(file) {
-  const reader = new FileReader();
-  reader.onload = () => {
-    try {
-      const data = JSON.parse(reader.result);
-      if (!data || !Array.isArray(data.tickets)) throw new Error('Not a NOC Desk export file');
-      state = ensureStateDefaults({
-        version: 1,
-        tickets: data.tickets,
-        seq: Number(data.seq) || data.tickets.length,
-        settings: data.settings || {},
-      });
-      selectedId = null;
-      saveState();
-      renderAll();
-      toast('Tickets imported');
-    } catch (err) {
-      toast(`Import failed: ${err.message}`);
+    await api('POST', `/api/tickets/${t.id}/notify`, { channels, team: t.team, message });
+    closeModal('modalNotify');
+    toast(`Notification recorded for ${t.team} via ${channels.join(', ')}`);
+    if (S.ticket && S.ticket.id === t.id) {
+      S.ticket = await api('GET', `/api/tickets/${t.id}`);
+      renderDetail();
     }
-  };
-  reader.readAsText(file);
+  } catch (ex) { toast(ex.message); }
 }
 
-/* ---------- Team members ---------- */
+/* ============================================================
+   Export
+   ============================================================ */
 
-function renderUserOptions() {
-  const onShift = state.users.find((u) => u.id === state.currentUserId);
-  const shiftEl = $('#onShiftName');
-  if (shiftEl) shiftEl.textContent = onShift ? onShift.name : 'No one on shift';
-
-  const filter = $('#filterAssignee');
-  if (filter) {
-    const value = filter.value;
-    filter.innerHTML = '<option value="">All assignees</option>' +
-      state.users.map((u) => `<option value="${esc(u.name)}">${esc(u.name)}</option>`).join('') +
-      '<option value="__none">Unassigned</option>';
-    filter.value = value;
-  }
-
-  const assignee = $('#fAssignee');
-  if (assignee) {
-    const value = assignee.value;
-    assignee.innerHTML = '<option value="">Unassigned</option>' +
-      state.users.map((u) => `<option value="${esc(u.name)}">${esc(u.name)}</option>`).join('');
-    assignee.value = value;
-  }
-
-  const suggestions = $('#userSuggestions');
-  if (suggestions) {
-    suggestions.innerHTML = state.users.map((u) => `<option value="${esc(u.name)}"></option>`).join('');
-  }
+async function exportData() {
+  try {
+    const tickets = await api('GET', '/api/tickets?limit=1000');
+    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), tickets }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `noc-desk-export-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast('Tickets exported');
+  } catch (ex) { toast(ex.message); }
 }
 
-function openUsers() {
-  renderUsersModal();
-  openModal('modalUsers');
-}
-
-function renderUsersModal() {
-  const list = $('#userList');
-  if (!list) return;
-
-  list.innerHTML = state.users.length
-    ? state.users.map((u) => `
-        <li class="user-item">
-          <div class="user-avatar" aria-hidden="true">${esc(u.name.slice(0, 1).toUpperCase())}</div>
-          <div class="user-main">
-            <div class="user-name">${esc(u.name)}${u.id === state.currentUserId ? ' <span class="shift-badge">On shift</span>' : ''}</div>
-            <div class="user-role">${esc(u.role || 'Team member')}</div>
-          </div>
-          ${u.id === state.currentUserId ? '' : `<button class="btn small" data-shift-user="${esc(u.id)}" type="button">Set on shift</button>`}
-          <button class="icon-btn" data-remove-user="${esc(u.id)}" type="button" aria-label="Remove ${esc(u.name)}">×</button>
-        </li>
-      `).join('')
-    : '<li class="user-empty">No team members yet. Add the first one below.</li>';
-}
-
-function addUser() {
-  const name = $('#newUserName').value.trim();
-  const role = $('#newUserRole').value.trim();
-  if (!name) return toast('Enter a name');
-
-  if (state.users.some((u) => u.name.toLowerCase() === name.toLowerCase())) {
-    return toast('That team member already exists');
-  }
-
-  const id = `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  state.users.push({ id, name, role });
-  if (!state.currentUserId) state.currentUserId = id;
-
-  $('#newUserName').value = '';
-  $('#newUserRole').value = '';
-  saveState();
-  renderAll();
-  renderUsersModal();
-  toast(`${name} added to the team`);
-}
-
-function removeUser(id) {
-  const user = state.users.find((u) => u.id === id);
-  if (!user) return;
-
-  state.users = state.users.filter((u) => u.id !== id);
-  if (state.currentUserId === id) state.currentUserId = state.users[0]?.id || null;
-  state.tickets.forEach((t) => { if (t.assignee === user.name) t.assignee = null; });
-
-  saveState();
-  renderAll();
-  renderUsersModal();
-  toast(`${user.name} removed${state.users.length ? '' : ' – no team members left'}`);
-}
-
-function setOnShift(id) {
-  if (!state.users.some((u) => u.id === id)) return;
-  state.currentUserId = id;
-  saveState();
-  renderAll();
-  renderUsersModal();
-  toast(`On shift: ${currentTech()}`);
-}
-
-/* ---------- Wiring ---------- */
-
-function initFilters() {
-  populateSiteSelects();
-}
-
-function populateSiteSelects() {
-  const sites = allSites();
-  const filterValue = $('#filterSite').value;
-  const formValue = $('#fSite').value;
-
-  $('#filterSite').innerHTML = '<option value="">All data centres</option>' +
-    sites.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
-  $('#filterSite').value = filterValue;
-
-  $('#fSite').innerHTML = '<option value="">Select data centre…</option>' +
-    sites.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
-  $('#fSite').value = formValue;
-}
-
-function clearFilters() {
-  filters.search = '';
-  filters.status = '';
-  filters.severity = '';
-  filters.site = '';
-  filters.assignee = '';
-  $('#searchInput').value = '';
-  $('#filterStatus').value = '';
-  $('#filterSeverity').value = '';
-  $('#filterSite').value = '';
-  $('#filterAssignee').value = '';
-  renderTable();
-}
+/* ============================================================
+   Wiring
+   ============================================================ */
 
 function initEvents() {
-  // Filters
-  $('#searchInput').addEventListener('input', (e) => {
-    filters.search = e.target.value;
-    renderTable();
+  // Navigation
+  $('#sideNav').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-view]');
+    if (btn) navigate(btn.dataset.view);
   });
-  $('#filterStatus').addEventListener('change', (e) => { filters.status = e.target.value; renderTable(); });
-  $('#filterSeverity').addEventListener('change', (e) => { filters.severity = e.target.value; renderTable(); });
-  $('#filterSite').addEventListener('change', (e) => { filters.site = e.target.value; renderTable(); });
-  $('#filterAssignee').addEventListener('change', (e) => { filters.assignee = e.target.value; renderTable(); });
-  $('#btnClearFilters').addEventListener('click', clearFilters);
-  $('#btnClearEmpty').addEventListener('click', clearFilters);
 
-  // Table selection
+  // Topbar
+  $('#btnLogout').addEventListener('click', logout);
+  $('#btnNotifications').addEventListener('click', () => navigate('notifications'));
+  $('#btnAvailability').addEventListener('click', async () => {
+    const next = S.user.availability === 'online' ? 'offline' : 'online';
+    try {
+      await api('POST', '/api/users/me/availability', { availability: next });
+      S.user.availability = next;
+      renderTopbar();
+      toast(`Availability set to ${next.toUpperCase()}`);
+      if (S.view === 'dashboard') renderDashboard();
+    } catch (ex) { toast(ex.message); }
+  });
+
+  // Tickets filters
+  $('#searchInput').addEventListener('input', debounce((e) => { S.filters.search = e.target.value; loadTickets(); }));
+  $('#filterStatus').addEventListener('change', (e) => { S.filters.status = e.target.value; loadTickets(); });
+  $('#filterSeverity').addEventListener('change', (e) => { S.filters.severity = e.target.value; loadTickets(); });
+  $('#filterSite').addEventListener('change', (e) => { S.filters.site = e.target.value; loadTickets(); });
+  $('#filterAssignee').addEventListener('change', (e) => { S.filters.assignee = e.target.value; loadTickets(); });
+  $('#btnClearFilters').addEventListener('click', () => {
+    S.filters = { search: '', status: '', severity: '', site: '', assignee: '' };
+    $('#searchInput').value = '';
+    $('#filterStatus').value = '';
+    $('#filterSeverity').value = '';
+    $('#filterSite').value = '';
+    $('#filterAssignee').value = '';
+    loadTickets();
+  });
+  $('#btnClearEmpty').addEventListener('click', () => $('#btnClearFilters').click());
+
+  // Ticket table + detail
   $('#ticketRows').addEventListener('click', (e) => {
     const row = e.target.closest('tr[data-id]');
-    if (row) selectTicket(row.dataset.id);
+    if (row) selectTicket(Number(row.dataset.id));
   });
 
-  // Detail panel actions
-  $('#detailPanel').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-action]');
+  $('#detailPanel').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-action], [data-remove-assignee]');
     if (!btn) return;
-    const ticket = getTicket(selectedId);
-    if (!ticket) return;
-
+    if (btn.dataset.removeAssignee) {
+      const ids = (S.ticket.assignees || []).map((a) => a.id).filter((id) => id !== btn.dataset.removeAssignee);
+      return patchTicket({ assigneeIds: ids });
+    }
     if (btn.dataset.action === 'close-detail') {
-      selectedId = null;
-      renderTable();
+      S.ticket = null;
+      renderTicketTable();
       renderDetail();
     } else if (btn.dataset.action === 'notify') {
-      openNotify(ticket.id);
+      openNotify(S.ticket.id);
     } else if (btn.dataset.action === 'add-note') {
       const text = $('#noteText').value.trim();
       if (!text) return toast('Write a note first');
-      addNote(ticket, text);
+      try {
+        S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
+        renderDetail();
+        toast('Note added');
+      } catch (ex) { toast(ex.message); }
+    } else if (btn.dataset.action === 'save-resolution') {
+      patchTicket({ resolutionNotes: $('#resolutionNotes').value.trim() });
     }
   });
 
   $('#detailPanel').addEventListener('change', (e) => {
-    const select = e.target.closest('[data-field]');
-    if (!select) return;
-    const ticket = getTicket(selectedId);
-    if (!ticket) return;
-    if (select.dataset.field === 'status') changeStatus(ticket, select.value);
-    if (select.dataset.field === 'assignee') changeAssignee(ticket, select.value);
+    const el = e.target.closest('[data-field]');
+    if (!el || !S.ticket) return;
+    if (el.dataset.field === 'status') patchTicket({ status: el.value });
+    else if (el.dataset.field === 'severity') patchTicket({ severity: el.value });
+    else if (el.dataset.field === 'add-assignee' && el.value) {
+      const ids = (S.ticket.assignees || []).map((a) => a.id);
+      patchTicket({ assigneeIds: [...ids, el.value] });
+    }
   });
 
   // New ticket
-  $('#btnNewTicket').addEventListener('click', () => {
-    resetNewForm();
-    openModal('modalNew');
-  });
+  $('#btnNewTicket').addEventListener('click', () => { resetNewForm(); populateDcSelects(); openModal('modalNew'); });
   $('#formNew').addEventListener('submit', submitNewTicket);
-
-  $('#fCategory').addEventListener('change', (e) => {
-    const team = CATEGORY_TEAM[e.target.value] || 'NOC Team';
-    $('#fTeam').value = team;
-  });
-
-  $('#formNew').addEventListener('input', (e) => {
-    if (e.target.classList.contains('invalid')) e.target.classList.remove('invalid');
-  });
+  $('#fSite').addEventListener('change', refreshFormAssignees);
+  $('#fCategory').addEventListener('change', (e) => { $('#fTeam').value = CATEGORY_TEAM[e.target.value] || 'NOC Team'; });
+  $('#formNew').addEventListener('input', (e) => { if (e.target.classList.contains('invalid')) e.target.classList.remove('invalid'); });
 
   // Notify modal
   $('#btnSendNotify').addEventListener('click', sendNotify);
@@ -945,34 +1712,135 @@ function initEvents() {
     toast(ok ? 'Message copied to clipboard' : 'Could not copy – select the text manually');
   });
   $('#btnEmailNotify').addEventListener('click', () => {
-    const t = getTicket(notifyTicketId);
+    const t = S.notifyTicket;
     if (!t) return;
     const address = TEAMS[t.team]?.email || '';
-    const subject = `[${t.severity}] ${t.id} · ${t.title}`;
-    const body = $('#nMessage').value;
-    window.location.href = `mailto:${address}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+    const subject = `[${t.severity}] ${t.number} · ${t.title}`;
+    window.location.href = `mailto:${address}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent($('#nMessage').value)}`;
   });
 
-  // Import / export
+  // Export / legacy import
   $('#btnExport').addEventListener('click', exportData);
-  $('#btnImport').addEventListener('click', () => $('#importFile').click());
-  $('#importFile').addEventListener('change', (e) => {
+  $('#btnImport').addEventListener('click', openLegacyImport);
+  $('#btnLegacyConfirm').addEventListener('click', confirmLegacyImport);
+  $('#btnLegacyImport').addEventListener('click', openLegacyImport);
+
+  // Users
+  $('#btnAddUser').addEventListener('click', () => openUserModal(null));
+  $('#formUser').addEventListener('submit', submitUserForm);
+  $('#userRows').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-user-action]');
+    if (!btn) return;
+    const row = e.target.closest('tr[data-user-id]');
+    userRowAction(row.dataset.userId, btn.dataset.userAction);
+  });
+  $('#userSearch').addEventListener('input', debounce((e) => { S.userFilters.search = e.target.value; renderUsersTable(); }));
+  $('#userRoleFilter').addEventListener('change', (e) => { S.userFilters.role = e.target.value; renderUsersTable(); });
+  $('#userDcFilter').addEventListener('change', (e) => { S.userFilters.dc = e.target.value; renderUsersTable(); });
+  $('#uDcList').addEventListener('change', (e) => {
+    const label = e.target.closest('.check-pill');
+    if (label) label.classList.toggle('checked', e.target.checked);
+  });
+
+  // Data centres
+  $('#btnAddDc').addEventListener('click', () => openDcModal(null));
+  $('#formDc').addEventListener('submit', submitDcForm);
+  $('#dcRows').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-dc-action]');
+    if (!btn) return;
+    const row = e.target.closest('tr[data-dc-id]');
+    dcRowAction(row.dataset.dcId, btn.dataset.dcAction);
+  });
+
+  // Audit
+  $('#auditSearch').addEventListener('input', debounce(() => renderAuditView()));
+  $('#auditEntityFilter').addEventListener('change', () => renderAuditView());
+  $('#btnAuditRefresh').addEventListener('click', () => renderAuditView());
+
+  // Alarms
+  $('#alarmDcSelect').addEventListener('change', (e) => {
+    S.alarmDcId = e.target.value;
+    S.alarmSelection.clear();
+    loadAlarms();
+    renderAivaStatus();
+  });
+  $('#btnAlarmRefresh').addEventListener('click', alarmSync);
+  $('#btnAlarmCreate').addEventListener('click', openAssignModal);
+  $('#btnAlarmClearSelection').addEventListener('click', () => {
+    S.alarmSelection.clear();
+    $$('.alarm-check').forEach((c) => { c.checked = false; });
+    $('#alarmSelectAll').checked = false;
+    updateAlarmSelectionBar();
+  });
+  $('#alarmSelectAll').addEventListener('change', (e) => {
+    const on = e.target.checked;
+    S.alarmSelection.clear();
+    $$('.alarm-check:not(:disabled)').forEach((c) => {
+      c.checked = on;
+      if (on) S.alarmSelection.add(c.closest('tr').dataset.alarmId);
+    });
+    updateAlarmSelectionBar();
+  });
+  $('#alarmRows').addEventListener('change', (e) => {
+    if (!e.target.classList.contains('alarm-check')) return;
+    const id = e.target.closest('tr').dataset.alarmId;
+    if (e.target.checked) S.alarmSelection.add(id); else S.alarmSelection.delete(id);
+    updateAlarmSelectionBar();
+  });
+  $('#btnAssignConfirm').addEventListener('click', confirmAssign);
+
+  // Settings
+  $('#btnAivaSave').addEventListener('click', saveAivaSettings);
+  $('#btnAivaSync').addEventListener('click', aivaSyncNow);
+  $('#btnAivaImport').addEventListener('click', () => $('#aivaImportFile').click());
+  $('#aivaImportFile').addEventListener('change', (e) => {
     const file = e.target.files[0];
-    if (file) importData(file);
+    if (file) importAivaJson(file);
     e.target.value = '';
   });
-
-  // Team members
-  $('#btnUsers').addEventListener('click', openUsers);
-  $('#btnAddUser').addEventListener('click', addUser);
-  $('#newUserName').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); addUser(); }
+  $('#btnSlaSave').addEventListener('click', saveSla);
+  $('#btnChangePassword').addEventListener('click', () => { $('#formPassword').reset(); openModal('modalPassword'); });
+  $('#formPassword').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if ($('#pNew').value !== $('#pNew2').value) return toast('The new passwords do not match');
+    try {
+      await api('POST', '/api/auth/change-password', {
+        currentPassword: $('#pCurrent').value,
+        newPassword: $('#pNew').value,
+      });
+      closeModal('modalPassword');
+      toast('Password changed');
+    } catch (ex) { toast(ex.message); }
   });
-  $('#userList').addEventListener('click', (e) => {
-    const shift = e.target.closest('[data-shift-user]');
-    if (shift) return setOnShift(shift.dataset.shiftUser);
-    const remove = e.target.closest('[data-remove-user]');
-    if (remove) removeUser(remove.dataset.removeUser);
+
+  // Notifications
+  $('#btnReadAll').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/notifications/read', { all: true });
+      await renderNotificationsView();
+      toast('All notifications marked read');
+    } catch (ex) { toast(ex.message); }
+  });
+  $('#notificationList').addEventListener('click', async (e) => {
+    const item = e.target.closest('[data-notif-id]');
+    if (!item) return;
+    const id = Number(item.dataset.notifId);
+    const notif = S.notifications.items.find((n) => n.id === id);
+    if (notif && !notif.readAt) {
+      await api('POST', '/api/notifications/read', { ids: [id] });
+      notif.readAt = new Date().toISOString();
+      item.classList.remove('unread');
+    }
+    if (notif && notif.ticketId) {
+      await navigate('tickets');
+      await selectTicket(notif.ticketId);
+    }
+  });
+
+  // Token modal
+  $('#btnCopyToken').addEventListener('click', async () => {
+    const ok = await copyText($('#tokenLink').value);
+    toast(ok ? 'Setup link copied' : 'Could not copy – copy it manually');
   });
 
   // Modal close buttons & backdrops
@@ -981,9 +1849,7 @@ function initEvents() {
     if (btn) closeModal(btn.dataset.close);
   });
   $$('.modal-backdrop').forEach((backdrop) => {
-    backdrop.addEventListener('mousedown', (e) => {
-      if (e.target === backdrop) closeModal(backdrop.id);
-    });
+    backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) closeModal(backdrop.id); });
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
@@ -993,11 +1859,11 @@ function initEvents() {
 }
 
 function init() {
-  initFilters();
-  initFormOptions();
+  $('#systemSuggestions').innerHTML = SYSTEMS.map((s) => `<option value="${esc(s)}"></option>`).join('');
+  $('#fTeam').innerHTML = Object.keys(TEAMS).map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+  $('#userSuggestions').innerHTML = '';
   initEvents();
-  resetNewForm();
-  renderAll();
+  boot();
 }
 
 init();
