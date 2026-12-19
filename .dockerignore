@@ -1,0 +1,7 @@
+.git
+.github
+server
+examples
+*.md
+.gitignore
+docker-compose.yml

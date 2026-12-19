@@ -1,0 +1,28 @@
+{
+  "tickets": [
+    {
+      "externalId": "AIVA-WO-1042",
+      "title": "UPS-04 battery string 2 impedance high",
+      "description": "AIVA work order raised from BMS alarm. Battery string 2 impedance above threshold; schedule a load test.",
+      "severity": "P2",
+      "status": "Acknowledged",
+      "site": "DFW1 · Dallas, TX",
+      "location": "Hall 2 · Row B · Rack B12",
+      "system": "UPS-04",
+      "category": "Power",
+      "assignee": "Elena Petrova",
+      "team": "Facilities & Power"
+    },
+    {
+      "externalId": "AIVA-WO-1043",
+      "title": "CRAC-3 condenser fan vibration",
+      "description": "Vibration trend on condenser fan 2; inspect bearings during the next window.",
+      "priority": "Medium",
+      "state": "in progress",
+      "site": "AMS4 · Amsterdam, NL",
+      "system": "CRAC-3",
+      "category": "Cooling",
+      "owner": "Marcus Chen"
+    }
+  ]
+}

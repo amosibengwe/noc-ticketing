@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NOC Desk · Data Centre Alert Ticketing</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">◈</div>
+      <div>
+        <div class="brand-name">NOC Desk</div>
+        <div class="brand-sub">Data Centre Alert Ticketing</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="on-shift on-shift-btn" id="btnUsers" type="button" title="Manage the technician team">On shift · <strong id="onShiftName">No one on shift</strong></button>
+      <button class="btn ghost" id="btnImport" type="button">Import</button>
+      <button class="btn ghost" id="btnExport" type="button">Export</button>
+      <input type="file" id="importFile" accept="application/json" hidden />
+      <button class="btn primary" id="btnNewTicket" type="button">+ New alert ticket</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="stats" id="stats" aria-label="Queue overview"></section>
+
+    <section class="toolbar" aria-label="Ticket filters">
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true">⌕</span>
+        <input id="searchInput" type="search" placeholder="Search by ticket, system, rack, assignee…" aria-label="Search tickets" />
+      </div>
+      <select id="filterStatus" aria-label="Filter by status">
+        <option value="">All statuses</option>
+        <option>New</option>
+        <option>Acknowledged</option>
+        <option>In Progress</option>
+        <option>Resolved</option>
+        <option>Closed</option>
+      </select>
+      <select id="filterSeverity" aria-label="Filter by severity">
+        <option value="">All severities</option>
+        <option value="P1">P1 · Critical</option>
+        <option value="P2">P2 · High</option>
+        <option value="P3">P3 · Medium</option>
+        <option value="P4">P4 · Low</option>
+      </select>
+      <select id="filterSite" aria-label="Filter by data centre">
+        <option value="">All data centres</option>
+      </select>
+      <select id="filterAssignee" aria-label="Filter by assignee">
+        <option value="">All assignees</option>
+      </select>
+      <button class="btn ghost small" id="btnClearFilters" type="button">Clear</button>
+    </section>
+
+    <section class="board">
+      <div class="table-card">
+        <div class="table-head">
+          <h2>Active queue</h2>
+          <span id="queueCount" class="muted"></span>
+        </div>
+        <div class="table-scroll">
+          <table class="ticket-table">
+            <thead>
+              <tr>
+                <th>Ticket</th>
+                <th>Sev</th>
+                <th>Alert / system</th>
+                <th>Data centre</th>
+                <th>Status</th>
+                <th>Assignee</th>
+                <th>SLA</th>
+              </tr>
+            </thead>
+            <tbody id="ticketRows"></tbody>
+          </table>
+        </div>
+        <div id="emptyState" class="empty hidden">
+          <div class="empty-icon" aria-hidden="true">◌</div>
+          <p>No tickets match the current filters.</p>
+          <button class="btn ghost" id="btnClearEmpty" type="button">Clear filters</button>
+        </div>
+      </div>
+
+      <aside id="detailPanel" class="detail hidden" aria-label="Ticket details"></aside>
+    </section>
+  </main>
+
+  <!-- New ticket modal -->
+  <div class="modal-backdrop hidden" id="modalNew" role="dialog" aria-modal="true" aria-labelledby="newTitle">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2 id="newTitle">New alert ticket</h2>
+          <p class="modal-sub">Log an alert found in a system and inform the technician team.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalNew" aria-label="Close">×</button>
+      </div>
+      <form id="formNew" novalidate>
+        <div class="form-grid">
+          <label class="field span-2">Alert title <span class="req">*</span>
+            <input id="fTitle" maxlength="120" placeholder="e.g. UPS-04 on bypass – loss of redundancy" />
+          </label>
+
+          <label class="field">Affected system <span class="req">*</span>
+            <input id="fSystem" list="systemSuggestions" placeholder="e.g. UPS-04, CRAC-3, Leaf-sw-12" />
+            <datalist id="systemSuggestions"></datalist>
+          </label>
+
+          <label class="field">Category
+            <select id="fCategory">
+              <option>Power</option>
+              <option>Cooling</option>
+              <option>Network</option>
+              <option>Server</option>
+              <option>Storage</option>
+              <option>Security</option>
+              <option>Environmental</option>
+              <option>Other</option>
+            </select>
+          </label>
+
+          <label class="field">Data centre / site <span class="req">*</span>
+            <select id="fSite"></select>
+          </label>
+
+          <label class="field">Location (room / row / rack)
+            <input id="fLocation" placeholder="e.g. Hall 2 · Row B · Rack B12" />
+          </label>
+
+          <fieldset class="field span-2 severity-field">
+            <legend>Severity <span class="req">*</span></legend>
+            <label><input type="radio" name="severity" value="P1" checked /> <span class="sev sev-p1">P1</span> Critical</label>
+            <label><input type="radio" name="severity" value="P2" /> <span class="sev sev-p2">P2</span> High</label>
+            <label><input type="radio" name="severity" value="P3" /> <span class="sev sev-p3">P3</span> Medium</label>
+            <label><input type="radio" name="severity" value="P4" /> <span class="sev sev-p4">P4</span> Low</label>
+          </fieldset>
+
+          <label class="field">Source
+            <select id="fSource">
+              <option>Monitoring alert</option>
+              <option>Manual inspection</option>
+              <option>Environmental sensor</option>
+              <option>Customer report</option>
+              <option>Change activity</option>
+              <option>Other</option>
+            </select>
+          </label>
+
+          <label class="field">Detected at
+            <input type="datetime-local" id="fDetectedAt" />
+          </label>
+
+          <label class="field">Reported by
+            <input id="fReportedBy" list="userSuggestions" placeholder="Your name" />
+            <datalist id="userSuggestions"></datalist>
+          </label>
+
+          <label class="field">Assign to (optional)
+            <select id="fAssignee">
+              <option value="">Unassigned</option>
+            </select>
+          </label>
+
+          <label class="field span-2">Impacted services
+            <input id="fImpact" placeholder="e.g. Payment API, DCIM portal, Rack B12 customers" />
+          </label>
+
+          <label class="field span-2">Alert details <span class="req">*</span>
+            <textarea id="fDescription" rows="4" placeholder="What the monitoring system reported, observed symptoms, scope, and immediate checks performed…"></textarea>
+          </label>
+        </div>
+
+        <div class="notify-strip">
+          <label class="check"><input type="checkbox" id="fNotify" checked /> Notify technician team on create</label>
+          <select id="fTeam" aria-label="Team to notify"></select>
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn ghost" data-close="modalNew">Cancel</button>
+          <button type="submit" class="btn primary">Create ticket</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Notify team modal -->
+  <div class="modal-backdrop hidden" id="modalNotify" role="dialog" aria-modal="true" aria-labelledby="notifyTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="notifyTitle">Notify technician team</h2>
+          <p class="modal-sub">Send the alert summary to the responsible team.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalNotify" aria-label="Close">×</button>
+      </div>
+
+      <div id="notifySummary" class="notify-summary"></div>
+
+      <fieldset class="field channels">
+        <legend>Channels</legend>
+        <label><input type="checkbox" class="nChannel" value="Email" checked /> Email</label>
+        <label><input type="checkbox" class="nChannel" value="Microsoft Teams" checked /> Teams</label>
+        <label><input type="checkbox" class="nChannel" value="Slack" /> Slack</label>
+        <label><input type="checkbox" class="nChannel" value="SMS / PagerDuty" /> SMS / PagerDuty</label>
+      </fieldset>
+
+      <label class="field">Message
+        <textarea id="nMessage" rows="10"></textarea>
+      </label>
+
+      <div class="modal-foot">
+        <button class="btn ghost" id="btnCopyNotify" type="button">Copy message</button>
+        <button class="btn ghost" id="btnEmailNotify" type="button">Open email</button>
+        <button class="btn primary" id="btnSendNotify" type="button">Send notification</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Technician team -->
+  <div class="modal-backdrop hidden" id="modalUsers" role="dialog" aria-modal="true" aria-labelledby="usersTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="usersTitle">Technician team</h2>
+          <p class="modal-sub">People who can be assigned NOC tickets.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalUsers" aria-label="Close">×</button>
+      </div>
+
+      <ul id="userList" class="user-list"></ul>
+
+      <div class="user-add">
+        <label class="field">Name
+          <input id="newUserName" placeholder="e.g. Jane Mwangi" />
+        </label>
+        <label class="field">Role
+          <input id="newUserRole" placeholder="e.g. NOC Technician" />
+        </label>
+        <button class="btn primary" id="btnAddUser" type="button">Add member</button>
+      </div>
+
+      <p class="side-hint">“On shift” sets who is acting in this session. Removing a member unassigns their tickets.</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
