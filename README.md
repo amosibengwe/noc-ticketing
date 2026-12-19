@@ -10,6 +10,22 @@ serves it and owns the AIVA connection.
 
 ## Quick start
 
+### Docker (any OS)
+
+```bash
+docker compose up --build
+# open http://localhost:8080
+```
+
+Or without Compose:
+
+```bash
+docker build -t noc-desk .
+docker run --rm -p 8080:80 noc-desk
+```
+
+### Windows backend
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File start.ps1
 # opens the single GUI at http://localhost:8787
@@ -25,14 +41,16 @@ powershell -ExecutionPolicy Bypass -File server\server.ps1
 Opening `index.html` directly still works for ticketing, but AIVA sync needs the
 backend.
 
-## Sharing with another developer
+## Sharing and collaboration
 
-- Send the project folder **without `server/data/`** – that folder can contain the AIVA token and local sync state.
-- Or use git: `git init` here and push to GitHub/GitLab. The included `.gitignore` already excludes `server/data/`.
-- Requirements on their machine: Windows + PowerShell 5.1 (built in) and a browser. Nothing to install.
-- Tickets are stored in the browser, not in the folder. To move them, use **Export** in the app and send the JSON (only if the ticket data is allowed to be shared).
-- Never share the AIVA token. Each developer configures their own backend if AIVA access is needed.
-- They start it with: `powershell -ExecutionPolicy Bypass -File start.ps1`
+The project lives on GitHub (private):
+**https://github.com/teamtcs48-ui/noc-desk**
+
+- Add teammates in GitHub: **Settings → Collaborators → Add people**.
+- Everyone works with branches and pull requests – see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- Requirements: a browser; Docker (any OS) or Windows PowerShell 5.1 for the backend. Nothing to install.
+- Tickets are stored in the browser, not in the repo. To move them, use **Export** in the app and send the JSON (only if the ticket data is allowed to be shared).
+- Never share the AIVA token. `server/data/` is git-ignored and must stay local.
 
 ## The workflow it supports
 
@@ -99,9 +117,13 @@ See [`AIVA-INTEGRATION.md`](AIVA-INTEGRATION.md) for the backend connector detai
 ```
 index.html              single GUI – markup and dialogs
 styles.css              dark NOC theme
-app.js                  queue, SLA logic, rendering, AIVA client
+app.js                  queue, SLA logic, rendering, team management
 server/server.ps1       backend: static server + AIVA gateway integration
 start.ps1               starts the backend and opens the GUI
+Dockerfile              nginx image serving the GUI
+docker-compose.yml      one-command Docker run
+CONTRIBUTING.md         branch / pull-request workflow
+.github/workflows/docker.yml  CI: build the Docker image
 AIVA-INTEGRATION.md     AIVA connection and mapping documentation
 examples/aiva-tickets.sample.json   sample inbound AIVA payload
 examples/aiva-alarms.sample.json    sample AIVA realtime alarm payload
