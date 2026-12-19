@@ -24,6 +24,13 @@ docker build -t noc-desk .
 docker run --rm -p 8080:80 noc-desk
 ```
 
+Docker Hub / registry: the GitHub Actions workflow builds the image on every change and publishes it to GitHub Container Registry on `main`:
+
+```bash
+docker pull ghcr.io/<github-owner>/noc-ticketing:latest
+docker run --rm -p 8080:80 ghcr.io/<github-owner>/noc-ticketing:latest
+```
+
 ### Windows backend
 
 ```powershell
