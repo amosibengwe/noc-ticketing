@@ -530,7 +530,7 @@ async function renderDashboard() {
     const slaPct = data.sla.compliancePct;
     extras = `
       <div class="dash-grid">
-        <section class="dash-card">
+        <section class="dash-card wide">
           <div class="dash-card-head"><h2>Tickets by data centre</h2><span class="muted">${data.ticketsByDc.length} sites</span></div>
           <div class="dash-card-body">
             <table class="mini-table">
@@ -557,7 +557,7 @@ async function renderDashboard() {
           </div>
         </section>
 
-        <section class="dash-card">
+        <section class="dash-card wide">
           <div class="dash-card-head"><h2>Recent activity</h2></div>
           <div class="dash-card-body">${activityFeed(data.recentActivity)}</div>
         </section>
@@ -575,7 +575,7 @@ async function renderDashboard() {
 
     extras = `
       <div class="dash-grid">
-        <section class="dash-card">
+        <section class="dash-card wide-3">
           <div class="dash-card-head"><h2>My data centres</h2></div>
           <div class="dash-card-body">
             <table class="mini-table">
@@ -589,7 +589,7 @@ async function renderDashboard() {
           </div>
         </section>
 
-        <section class="dash-card">
+        <section class="dash-card wide">
           <div class="dash-card-head"><h2>Recent activity</h2></div>
           <div class="dash-card-body">${activityFeed(data.recentActivity)}</div>
         </section>
@@ -616,7 +616,7 @@ async function renderDashboard() {
             </div>
           </div>
         </section>
-        <section class="dash-card">
+        <section class="dash-card wide">
           <div class="dash-card-head"><h2>My data centres</h2></div>
           <div class="dash-card-body">
             ${data.dataCentres.length

@@ -173,7 +173,6 @@ button { cursor: pointer; }
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 12px;
 }
-
 .stat {
   position: relative;
   overflow: hidden;
@@ -1445,7 +1444,11 @@ button { cursor: pointer; }
 
 /* ---------- Dashboard extras ---------- */
 
-.dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; align-items: start; }
+/* Same gap and column track as the stat cards so every dashboard card aligns. */
+.dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: start; }
+.dash-card.wide { grid-column: span 2; }
+.dash-card.wide-3 { grid-column: span 3; }
+@media (max-width: 720px) { .dash-card.wide, .dash-card.wide-3 { grid-column: auto; } }
 .dash-card {
   background: var(--panel);
   border: 1px solid var(--line);
