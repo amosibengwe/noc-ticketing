@@ -1624,6 +1624,14 @@ function initEvents() {
     if (btn) navigate(btn.dataset.view);
   });
 
+  // Logo returns to the dashboard (and refreshes it)
+  const brand = $('#brandHome');
+  if (brand) {
+    brand.addEventListener('click', () => {
+      if (S.user) navigate('dashboard');
+    });
+  }
+
   // Topbar
   $('#btnLogout').addEventListener('click', logout);
   $('#btnNotifications').addEventListener('click', () => navigate('notifications'));

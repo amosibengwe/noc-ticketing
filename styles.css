@@ -1512,6 +1512,17 @@ button { cursor: pointer; }
 
 /* ---------- Globotech logo ---------- */
 
-.brand-logo { width: 42px; height: 42px; flex: none; }
-.brand-logo svg { display: block; width: 100%; height: 100%; filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.25)); }
-.brand-logo.large { width: 54px; height: 54px; }
+.brand-img { height: 34px; width: auto; display: block; }
+.brand-img.large { height: 46px; }
+.brand-logo-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.brand-logo-btn:hover { opacity: 0.85; }
+.brand-logo-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 720px) { .brand-img { height: 28px; } .brand-img.large { height: 40px; } }
