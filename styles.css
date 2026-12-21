@@ -1445,6 +1445,7 @@ button { cursor: pointer; }
 /* ---------- Dashboard extras ---------- */
 
 /* Same gap and column track as the stat cards so every dashboard card aligns. */
+#dashContent { display: flex; flex-direction: column; gap: 12px; }
 .dash-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: start; }
 .dash-card.wide { grid-column: span 2; }
 .dash-card.wide-3 { grid-column: span 3; }
