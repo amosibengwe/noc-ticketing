@@ -41,7 +41,7 @@ function sessionUser(req) {
   const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   if (!token) return null;
   const row = db.prepare(
-    `SELECT s.id AS session_id, s.expires_at, u.id, u.name, u.email, u.role, u.active, u.availability
+    `SELECT s.id AS session_id, s.expires_at, u.id, u.name, u.email, u.role, u.active, u.account_status, u.availability
      FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.id = ?`
   ).get(hashToken(token));
@@ -50,7 +50,7 @@ function sessionUser(req) {
     db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
     return null;
   }
-  if (!row.active) return null;
+  if (!row.active || row.account_status !== 'Active') return null;
   return row;
 }
 
@@ -123,15 +123,19 @@ function userDataCentreIds(userId) {
 }
 
 function accessibleDataCentreIds(user) {
-  if (isAdmin(user)) {
+  if (!user) return [];
+  // Admins and NOC engineers are authorized across every registered site.
+  if (isAdmin(user) || user.role === 'noc_engineer') {
     return db.prepare('SELECT id FROM data_centres').all().map((r) => r.id);
   }
   return userDataCentreIds(user.id);
 }
 
 function canAccessDataCentre(user, dcId) {
-  if (!user) return false;
-  if (isAdmin(user)) return true;
+  if (!user || !dcId) return false;
+  if (isAdmin(user) || user.role === 'noc_engineer') {
+    return Boolean(db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcId));
+  }
   return userDataCentreIds(user.id).includes(dcId);
 }
 

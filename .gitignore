@@ -1,4 +1,6 @@
 server/data/
 backend/node_modules/
 backend/data/
-~$*
+*.db
+*.db-wal
+*.db-shm

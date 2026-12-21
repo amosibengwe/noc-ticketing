@@ -158,11 +158,16 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL,
+    username      TEXT,
     email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT,
     role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_engineer','technician')),
     active        INTEGER NOT NULL DEFAULT 1,
+    account_status TEXT NOT NULL DEFAULT 'Active',
     availability  TEXT NOT NULL DEFAULT 'offline' CHECK (availability IN ('online','offline')),
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    last_shift_started_at TEXT,
+    last_shift_ended_at   TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     last_login_at TEXT
@@ -311,6 +316,52 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_audit_created    ON audit_log(created_at);
   CREATE INDEX IF NOT EXISTS idx_sessions_user    ON sessions(user_id);
 `);
+
+/* ---------- migrations (idempotent, additive) ---------- */
+
+function migrateUserManagement() {
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  const add = (name, ddl) => {
+    if (!cols.includes(name)) {
+      db.exec(`ALTER TABLE users ADD COLUMN ${ddl}`);
+      cols.push(name);
+    }
+  };
+
+  add('username', 'username TEXT');
+  add('account_status', "account_status TEXT NOT NULL DEFAULT 'Active'");
+  add('must_change_password', 'must_change_password INTEGER NOT NULL DEFAULT 0');
+  add('last_shift_started_at', 'last_shift_started_at TEXT');
+  add('last_shift_ended_at', 'last_shift_ended_at TEXT');
+
+  // Legacy active flag -> account_status.
+  db.exec(`
+    UPDATE users
+       SET account_status = CASE WHEN active = 1 THEN 'Active' ELSE 'Inactive' END
+     WHERE account_status IS NULL OR account_status = ''
+  `);
+
+  // Unique usernames derived from email local-parts for existing users.
+  const missing = db.prepare("SELECT id, email FROM users WHERE username IS NULL OR username = ''").all();
+  if (missing.length) {
+    const taken = new Set(
+      db.prepare("SELECT username FROM users WHERE username IS NOT NULL AND username != ''").all()
+        .map((r) => String(r.username).toLowerCase())
+    );
+    for (const u of missing) {
+      const base = String(u.email).split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'user';
+      let candidate = base;
+      let i = 1;
+      while (taken.has(candidate)) { candidate = `${base}${i}`; i += 1; }
+      taken.add(candidate);
+      db.prepare('UPDATE users SET username = ? WHERE id = ?').run(candidate, u.id);
+    }
+  }
+
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE)');
+}
+
+migrateUserManagement();
 
 /* ---------- seeding ---------- */
 

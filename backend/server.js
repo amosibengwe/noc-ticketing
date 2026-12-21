@@ -75,17 +75,24 @@ function dcRow(row) {
 
 function userRow(row) {
   if (!row) return null;
+  const accountStatus = row.account_status || (row.active ? 'Active' : 'Inactive');
+  const onShift = row.availability === 'online';
   return {
     id: row.id,
     name: row.name,
+    username: row.username || '',
     email: row.email,
     role: row.role,
-    active: Boolean(row.active),
-    availability: row.availability,
+    active: Boolean(row.active) && accountStatus === 'Active',
+    accountStatus,
+    availability: onShift ? 'ON_SHIFT' : 'OFF_SHIFT',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     lastLoginAt: row.last_login_at,
+    lastShiftStartedAt: row.last_shift_started_at || null,
+    lastShiftEndedAt: row.last_shift_ended_at || null,
     mustSetup: !row.password_hash,
+    mustChangePassword: Boolean(row.must_change_password),
     dataCentreIds: db.prepare('SELECT data_centre_id FROM user_data_centres WHERE user_id = ?')
       .all(row.id).map((r) => r.data_centre_id),
   };
@@ -236,7 +243,9 @@ app.post('/api/auth/login', (req, res) => {
     recordFailure(req, email);
     return res.status(401).json({ error: 'Invalid email or password' });
   }
-  if (!user.active) return res.status(403).json({ error: 'This account is deactivated. Contact an administrator.' });
+  if (!user.active || (user.account_status || 'Active') !== 'Active') {
+    return res.status(403).json({ error: 'This account is not active. Contact an administrator.' });
+  }
 
   clearFailures(req, email);
   const { token } = createSession(user, req);
@@ -279,7 +288,7 @@ app.post('/api/auth/setup', (req, res) => {
   if (!row) return res.status(400).json({ error: 'This setup link is invalid or has expired. Ask an administrator for a new one.' });
 
   tx(() => {
-    db.prepare('UPDATE users SET password_hash = ?, active = 1, updated_at = ? WHERE id = ?')
+    db.prepare("UPDATE users SET password_hash = ?, active = 1, account_status = 'Active', must_change_password = 0, updated_at = ? WHERE id = ?")
       .run(hashPassword(password), now(), row.user_id);
     db.prepare('UPDATE setup_tokens SET used_at = ? WHERE id = ?').run(now(), row.id);
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.user_id);
@@ -309,17 +318,55 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
    users (admin)
    ============================================================ */
 
+const USERNAME_RE = /^[A-Za-z0-9._-]{3,32}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ACCOUNT_STATUSES = ['Active', 'Inactive', 'Disabled'];
+
+const accountStatusOf = (row) => row.account_status || (row.active ? 'Active' : 'Inactive');
+
+function activeAdminCount(excludeId) {
+  return db.prepare(
+    `SELECT COUNT(*) AS c FROM users
+      WHERE role IN ('admin','super_admin') AND active = 1 AND account_status = 'Active' AND id != ?`
+  ).get(excludeId || '').c;
+}
+
+function forceOffShift(userId) {
+  const ts = now();
+  db.prepare("UPDATE users SET availability = 'offline', last_shift_ended_at = ?, updated_at = ? WHERE id = ?")
+    .run(ts, ts, userId);
+}
+
+function userDcIds(userId) {
+  return db.prepare('SELECT data_centre_id FROM user_data_centres WHERE user_id = ?')
+    .all(userId).map((r) => r.data_centre_id);
+}
+
 app.get('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
-  const { role, dataCentreId, search, active } = req.query;
+  const { role, dataCentreId, search, active, accountStatus, page, pageSize } = req.query;
   let rows = db.prepare('SELECT * FROM users ORDER BY name').all();
   if (role) rows = rows.filter((u) => u.role === role);
+  if (accountStatus) rows = rows.filter((u) => (u.account_status || 'Active') === accountStatus);
   if (active !== undefined && active !== '') rows = rows.filter((u) => Boolean(u.active) === (active === 'true'));
   if (search) {
     const q = String(search).toLowerCase();
-    rows = rows.filter((u) => u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q));
+    rows = rows.filter((u) => [u.name, u.email, u.username]
+      .filter(Boolean)
+      .some((v) => String(v).toLowerCase().includes(q)));
   }
   let users = rows.map(userRow);
   if (dataCentreId) users = users.filter((u) => u.dataCentreIds.includes(dataCentreId));
+
+  if (page !== undefined) {
+    const p = Math.max(1, Number(page) || 1);
+    const size = Math.min(100, Math.max(1, Number(pageSize) || 10));
+    return res.json({
+      users: users.slice((p - 1) * size, p * size),
+      total: users.length,
+      page: p,
+      pageSize: size,
+    });
+  }
   res.json(users);
 });
 
@@ -331,7 +378,7 @@ app.get('/api/users/technicians', requireAuth, (req, res) => {
   const rows = db.prepare(
     `SELECT u.* FROM users u
      JOIN user_data_centres udc ON udc.user_id = u.id
-     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
+     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.account_status = 'Active'
      ORDER BY u.name`
   ).all(dataCentreId);
 
@@ -346,47 +393,81 @@ app.get('/api/users/technicians', requireAuth, (req, res) => {
 });
 
 app.post('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
-  const { name, email, role = 'technician', dataCentreIds = [] } = req.body || {};
-  if (!name || !email) return res.status(400).json({ error: 'Name and email are required' });
+  const body = req.body || {};
+  const name = String(body.name || '').trim();
+  const username = String(body.username || '').trim();
+  const email = String(body.email || '').trim();
+  const role = body.role || 'technician';
+  const accountStatus = body.accountStatus || 'Active';
+  const password = body.password;
+  let dcIds = Array.isArray(body.dataCentreIds) ? [...new Set(body.dataCentreIds)] : [];
+
+  if (!name || !username || !email) {
+    return res.status(400).json({ error: 'Full name, username and email are required' });
+  }
+  if (!USERNAME_RE.test(username)) {
+    return res.status(400).json({ error: 'Username must be 3-32 characters: letters, numbers, dot, underscore or dash' });
+  }
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
   if (!USER_ROLES.includes(role)) return res.status(400).json({ error: 'Invalid role' });
+  if (!ACCOUNT_STATUSES.includes(accountStatus)) return res.status(400).json({ error: 'Invalid account status' });
   if ((role === 'admin' || role === 'super_admin') && req.user.role !== 'super_admin') {
     return res.status(403).json({ error: 'Only a Super Administrator can create administrator accounts' });
   }
-  const availability = role === 'technician' && ['online', 'offline'].includes(req.body.availability)
-    ? req.body.availability
-    : 'offline';
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(String(email).trim())) {
+  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) {
     return res.status(409).json({ error: 'A user with that email already exists' });
   }
-  const dcIds = [...new Set(dataCentreIds)];
-  for (const dcId of dcIds) {
-    if (!db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcId)) {
-      return res.status(400).json({ error: `Unknown data centre: ${dcId}` });
+  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
+    return res.status(409).json({ error: 'A user with that username already exists' });
+  }
+
+  if (role === 'technician') {
+    if (dcIds.length !== 1) {
+      return res.status(400).json({ error: 'A technician must be assigned to exactly one data centre' });
     }
+    if (!db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcIds[0])) {
+      return res.status(400).json({ error: 'Unknown data centre' });
+    }
+  } else {
+    // NOC Engineers, Admins and Super Admins are not scoped to one site.
+    dcIds = [];
   }
-  if (role === 'technician' && dcIds.length === 0) {
-    return res.status(400).json({ error: 'A technician must be assigned to at least one data centre' });
+
+  let passwordHash = null;
+  if (password !== undefined && password !== null && String(password) !== '') {
+    const policyError = validatePassword(password);
+    if (policyError) return res.status(400).json({ error: policyError });
+    passwordHash = hashPassword(password);
   }
+
+  const active = accountStatus === 'Active' ? 1 : 0;
 
   const result = tx(() => {
     const id = newId('usr');
     db.prepare(
-      `INSERT INTO users (id, name, email, password_hash, role, active, availability, created_at, updated_at)
-       VALUES (?, ?, ?, NULL, ?, 1, ?, ?, ?)`
-    ).run(id, String(name).trim(), String(email).trim(), role, availability, now(), now());
+      `INSERT INTO users (id, name, username, email, password_hash, role, active, account_status,
+                          availability, must_change_password, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'offline', 0, ?, ?)`
+    ).run(id, name, username, email, passwordHash, role, active, accountStatus, now(), now());
     const insDc = db.prepare('INSERT INTO user_data_centres (user_id, data_centre_id) VALUES (?, ?)');
     for (const dcId of dcIds) insDc.run(id, dcId);
-    const setup = createSetupToken(id, 'initial', req.user.id);
+    // New accounts always start OFF SHIFT; a setup link is only needed without a password.
+    const setup = passwordHash ? null : createSetupToken(id, 'initial', req.user.id);
     return { id, setup };
   });
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(result.id);
-  audit(actorRef(req.user), 'user.create', 'user', result.id, { name, email, role, dataCentreIds: dcIds }, clientIp(req));
+  audit(actorRef(req.user), 'user.create', 'user', result.id, {
+    name, username, email, role, dataCentreIds: dcIds, accountStatus,
+  }, clientIp(req));
+
   res.status(201).json({
     user: userRow(user),
-    setupToken: result.setup.token,
-    setupExpiresAt: result.setup.expiresAt,
-    setupLink: `/setup?token=${encodeURIComponent(result.setup.token)}`,
+    ...(result.setup ? {
+      setupToken: result.setup.token,
+      setupExpiresAt: result.setup.expiresAt,
+      setupLink: `/setup?token=${encodeURIComponent(result.setup.token)}`,
+    } : {}),
   });
 });
 
@@ -401,14 +482,38 @@ app.patch('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =>
   const fields = [];
   const params = [];
   const changes = {};
+  const finalRole = body.role !== undefined ? body.role : target.role;
 
-  if (body.name !== undefined) { fields.push('name = ?'); params.push(String(body.name).trim()); changes.name = body.name; }
+  if (body.availability !== undefined) {
+    return res.status(400).json({ error: 'Shift availability can only be changed by the user from their own account' });
+  }
+
+  if (body.name !== undefined) {
+    const name = String(body.name).trim();
+    if (!name) return res.status(400).json({ error: 'Name cannot be empty' });
+    fields.push('name = ?'); params.push(name); changes.name = name;
+  }
+
+  if (body.username !== undefined) {
+    const username = String(body.username).trim();
+    if (!USERNAME_RE.test(username)) {
+      return res.status(400).json({ error: 'Username must be 3-32 characters: letters, numbers, dot, underscore or dash' });
+    }
+    if (db.prepare('SELECT id FROM users WHERE username = ? AND id != ?').get(username, target.id)) {
+      return res.status(409).json({ error: 'Another user already has that username' });
+    }
+    fields.push('username = ?'); params.push(username); changes.username = username;
+  }
+
   if (body.email !== undefined) {
     const email = String(body.email).trim();
-    const clash = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email, target.id);
-    if (clash) return res.status(409).json({ error: 'Another user already has that email' });
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+    if (db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email, target.id)) {
+      return res.status(409).json({ error: 'Another user already has that email' });
+    }
     fields.push('email = ?'); params.push(email); changes.email = email;
   }
+
   if (body.role !== undefined) {
     if (!USER_ROLES.includes(body.role)) return res.status(400).json({ error: 'Invalid role' });
     if ((body.role === 'admin' || body.role === 'super_admin') && req.user.role !== 'super_admin') {
@@ -417,47 +522,77 @@ app.patch('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =>
     if (target.id === req.user.id && body.role !== target.role) {
       return res.status(400).json({ error: 'You cannot change your own role' });
     }
+    if (ADMIN_ROLES.includes(target.role) && !ADMIN_ROLES.includes(body.role) && activeAdminCount(target.id) === 0) {
+      return res.status(400).json({ error: 'Cannot demote the last active administrator' });
+    }
     fields.push('role = ?'); params.push(body.role); changes.role = body.role;
   }
-  if (body.availability !== undefined) {
-    if (!['online', 'offline'].includes(body.availability)) return res.status(400).json({ error: 'Invalid availability' });
-    fields.push('availability = ?'); params.push(body.availability); changes.availability = body.availability;
-  }
-  if (body.active !== undefined) {
-    const active = Boolean(body.active);
-    if (target.id === req.user.id && !active) return res.status(400).json({ error: 'You cannot deactivate your own account' });
-    if (!active && target.role === 'super_admin') {
-      const remaining = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'super_admin' AND active = 1 AND id != ?").get(target.id).c;
-      if (remaining === 0) return res.status(400).json({ error: 'Cannot deactivate the last active Super Administrator' });
-    }
-    fields.push('active = ?'); params.push(active ? 1 : 0); changes.active = active;
-    if (!active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
-  }
 
+  // Role-driven data-centre assignment.
   let dcIds = null;
-  if (Array.isArray(body.dataCentreIds)) {
-    dcIds = [...new Set(body.dataCentreIds)];
-    for (const dcId of dcIds) {
-      if (!db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcId)) {
-        return res.status(400).json({ error: `Unknown data centre: ${dcId}` });
+  if (Array.isArray(body.dataCentreIds) || body.role !== undefined) {
+    dcIds = Array.isArray(body.dataCentreIds) ? [...new Set(body.dataCentreIds)] : userDcIds(target.id);
+    if (finalRole === 'technician') {
+      if (dcIds.length !== 1) {
+        return res.status(400).json({ error: 'A technician must be assigned to exactly one data centre' });
       }
-    }
-    const finalRole = body.role !== undefined ? body.role : target.role;
-    if (finalRole === 'technician' && dcIds.length === 0) {
-      return res.status(400).json({ error: 'A technician must be assigned to at least one data centre' });
+      if (!db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcIds[0])) {
+        return res.status(400).json({ error: 'Unknown data centre' });
+      }
+    } else {
+      dcIds = [];
     }
     changes.dataCentreIds = dcIds;
   }
 
+  // Account status (Active / Inactive / Disabled) - admin only.
+  let nextStatus = accountStatusOf(target);
+  let statusChanged = false;
+  if (body.accountStatus !== undefined || body.active !== undefined) {
+    nextStatus = body.accountStatus !== undefined
+      ? body.accountStatus
+      : (body.active ? 'Active' : 'Inactive');
+    if (!ACCOUNT_STATUSES.includes(nextStatus)) return res.status(400).json({ error: 'Invalid account status' });
+    if (target.id === req.user.id && nextStatus !== 'Active') {
+      return res.status(400).json({ error: 'You cannot deactivate your own account' });
+    }
+    if (nextStatus !== 'Active' && ADMIN_ROLES.includes(target.role) && activeAdminCount(target.id) === 0) {
+      return res.status(400).json({ error: 'Cannot deactivate the last active administrator' });
+    }
+    statusChanged = nextStatus !== accountStatusOf(target);
+    fields.push('account_status = ?', 'active = ?');
+    params.push(nextStatus, nextStatus === 'Active' ? 1 : 0);
+    changes.accountStatus = nextStatus;
+  }
+
+  // Admin-initiated password reset (optional force-change on next login).
+  let passwordReset = false;
+  if (body.password !== undefined && String(body.password) !== '') {
+    const policyError = validatePassword(body.password);
+    if (policyError) return res.status(400).json({ error: policyError });
+    fields.push('password_hash = ?', 'must_change_password = ?');
+    params.push(hashPassword(body.password), body.forcePasswordChange ? 1 : 0);
+    changes.passwordReset = true;
+    passwordReset = true;
+  }
+
+  if (!fields.length && dcIds === null) return res.json(userRow(target));
+
   tx(() => {
     if (fields.length) {
-      db.prepare(`UPDATE users SET ${fields.join(', ')}, updated_at = ? WHERE id = ?`).run(...params, now(), target.id);
+      db.prepare(`UPDATE users SET ${fields.join(', ')}, updated_at = ? WHERE id = ?`)
+        .run(...params, now(), target.id);
     }
-    if (dcIds) {
+    if (dcIds !== null) {
       db.prepare('DELETE FROM user_data_centres WHERE user_id = ?').run(target.id);
       const ins = db.prepare('INSERT INTO user_data_centres (user_id, data_centre_id) VALUES (?, ?)');
       for (const dcId of dcIds) ins.run(target.id, dcId);
     }
+    if (statusChanged && nextStatus !== 'Active') {
+      forceOffShift(target.id);
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+    }
+    if (passwordReset) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
   });
 
   audit(actorRef(req.user), 'user.update', 'user', target.id, changes, clientIp(req));
@@ -471,8 +606,9 @@ app.post('/api/users/:id/reset-access', requireAuth, requireRole(ADMIN_ROLES), (
     return res.status(403).json({ error: 'Only a Super Administrator can reset a Super Administrator' });
   }
   const setup = createSetupToken(target.id, 'reset', req.user.id);
-  db.prepare('UPDATE users SET password_hash = NULL, updated_at = ? WHERE id = ?').run(now(), target.id);
+  db.prepare('UPDATE users SET password_hash = NULL, must_change_password = 0, updated_at = ? WHERE id = ?').run(now(), target.id);
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+  forceOffShift(target.id);
   audit(actorRef(req.user), 'user.reset_access', 'user', target.id, null, clientIp(req));
   res.json({
     setupToken: setup.token,
@@ -485,10 +621,11 @@ app.delete('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
   if (!target) return res.status(404).json({ error: 'User not found' });
   if (target.id === req.user.id) return res.status(400).json({ error: 'You cannot remove your own account' });
-  if (target.role === 'super_admin') {
-    if (req.user.role !== 'super_admin') return res.status(403).json({ error: 'Only a Super Administrator can remove a Super Administrator' });
-    const remaining = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'super_admin' AND active = 1 AND id != ?").get(target.id).c;
-    if (remaining === 0) return res.status(400).json({ error: 'Cannot remove the last active Super Administrator' });
+  if (target.role === 'super_admin' && req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Only a Super Administrator can remove a Super Administrator' });
+  }
+  if (ADMIN_ROLES.includes(target.role) && activeAdminCount(target.id) === 0) {
+    return res.status(400).json({ error: 'Cannot remove the last active administrator' });
   }
 
   const referenced =
@@ -497,8 +634,9 @@ app.delete('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =
     db.prepare('SELECT COUNT(*) AS c FROM ticket_assignees WHERE user_id = ?').get(target.id).c;
 
   if (referenced > 0) {
-    db.prepare('UPDATE users SET active = 0, updated_at = ? WHERE id = ?').run(now(), target.id);
+    db.prepare("UPDATE users SET active = 0, account_status = 'Disabled', updated_at = ? WHERE id = ?").run(now(), target.id);
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+    forceOffShift(target.id);
     audit(actorRef(req.user), 'user.deactivate', 'user', target.id, { reason: 'referenced by tickets' }, clientIp(req));
     return res.json({ ok: true, deactivated: true });
   }
@@ -508,15 +646,42 @@ app.delete('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =
   res.json({ ok: true, deleted: true });
 });
 
-app.post('/api/users/me/availability', requireAuth, (req, res) => {
-  const { availability } = req.body || {};
-  if (!['online', 'offline'].includes(availability)) return res.status(400).json({ error: 'Invalid availability' });
-  if (req.user.role !== 'technician' && !isAdmin(req.user)) {
-    return res.status(403).json({ error: 'Only technicians can change their own availability' });
+function setShift(req, res, shift) {
+  if (!['ON_SHIFT', 'OFF_SHIFT'].includes(shift)) {
+    return res.status(400).json({ error: 'Shift must be ON_SHIFT or OFF_SHIFT' });
   }
-  db.prepare('UPDATE users SET availability = ?, updated_at = ? WHERE id = ?').run(availability, now(), req.user.id);
-  audit(actorRef(req.user), 'user.availability', 'user', req.user.id, { availability }, clientIp(req));
-  res.json({ ok: true, availability });
+  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!row) return res.status(404).json({ error: 'User not found' });
+  if (!row.active || accountStatusOf(row) !== 'Active') {
+    return res.status(403).json({ error: 'Your account is not active' });
+  }
+  if (row.role !== 'technician') {
+    return res.status(403).json({ error: 'Only technicians have a shift status' });
+  }
+
+  const ts = now();
+  if (shift === 'ON_SHIFT') {
+    db.prepare("UPDATE users SET availability = 'online', last_shift_started_at = ?, updated_at = ? WHERE id = ?")
+      .run(ts, ts, req.user.id);
+  } else {
+    db.prepare("UPDATE users SET availability = 'offline', last_shift_ended_at = ?, updated_at = ? WHERE id = ?")
+      .run(ts, ts, req.user.id);
+  }
+  audit(actorRef(req.user), 'user.shift', 'user', req.user.id, { shift }, clientIp(req));
+  res.json({ ok: true, availability: shift });
+}
+
+app.post('/api/users/me/shift', requireAuth, (req, res) => {
+  setShift(req, res, (req.body || {}).shift);
+});
+
+// Legacy alias used by older clients.
+app.post('/api/users/me/availability', requireAuth, (req, res) => {
+  const value = (req.body || {}).availability;
+  const shift = value === 'online' || value === 'ON_SHIFT'
+    ? 'ON_SHIFT'
+    : value === 'offline' || value === 'OFF_SHIFT' ? 'OFF_SHIFT' : value;
+  setShift(req, res, shift);
 });
 
 /* ============================================================
@@ -524,17 +689,18 @@ app.post('/api/users/me/availability', requireAuth, (req, res) => {
    ============================================================ */
 
 function dcWithCounts(row, user) {
+  // NOC Engineers are not scoped to a site, so every DC shows the full pool.
   const engineers = db.prepare(
-    `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
-     WHERE udc.data_centre_id = ? AND u.role = 'noc_engineer' AND u.active = 1`
-  ).get(row.id).c;
+    "SELECT COUNT(*) AS c FROM users WHERE role = 'noc_engineer' AND active = 1 AND account_status = 'Active'"
+  ).get().c;
   const technicians = db.prepare(
     `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
-     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1`
+     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.account_status = 'Active'`
   ).get(row.id).c;
   const techniciansOnline = db.prepare(
     `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
-     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.availability = 'online'`
+     WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
+       AND u.account_status = 'Active' AND u.availability = 'online'`
   ).get(row.id).c;
   const openTickets = db.prepare(
     "SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status NOT IN ('Resolved','Closed')"
@@ -665,11 +831,14 @@ app.get('/api/tickets/:id', requireAuth, (req, res) => {
 function validateAssignees(actor, dcId, userIds) {
   const ids = [...new Set((userIds || []).filter(Boolean))];
   const users = ids.map((id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id));
-  if (users.some((u) => !u || !u.active)) return { error: 'One of the selected users does not exist or is inactive' };
+  if (users.some((u) => !u || !u.active || (u.account_status || 'Active') !== 'Active')) {
+    return { error: 'One of the selected users does not exist or is not active' };
+  }
   for (const u of users) {
     if (u.role === 'technician') {
       const inDc = db.prepare('SELECT 1 FROM user_data_centres WHERE user_id = ? AND data_centre_id = ?').get(u.id, dcId);
-      if (!inDc && !isAdmin(actor)) return { error: `${u.name} is not assigned to this data centre` };
+      if (!inDc) return { error: `${u.name} is not assigned to this data centre` };
+      if (u.availability !== 'online') return { error: `${u.name} is not ON SHIFT and cannot be assigned` };
     }
   }
   return { users };
@@ -1072,9 +1241,9 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     const total = db.prepare('SELECT COUNT(*) AS c FROM tickets').get().c;
     const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')").get().c;
     const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Resolved','Closed')").get().c;
-    const users = db.prepare('SELECT COUNT(*) AS c FROM users WHERE active = 1').get().c;
-    const techTotal = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1").get().c;
-    const techOnline = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND availability = 'online'").get().c;
+    const users = db.prepare("SELECT COUNT(*) AS c FROM users WHERE active = 1 AND account_status = 'Active'").get().c;
+    const techTotal = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active'").get().c;
+    const techOnline = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active' AND availability = 'online'").get().c;
     const alarmsActive = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE is_cleared = 0').get().c;
     const byDc = db.prepare(
       `SELECT dc.id, dc.name, dc.code,
@@ -1120,11 +1289,12 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
         openTickets: db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status NOT IN ('Resolved','Closed')").get(dcId).c,
         availableTechnicians: db.prepare(
           `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
-           WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.availability = 'online'`
+           WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
+             AND u.account_status = 'Active' AND u.availability = 'online'`
         ).get(dcId).c,
         technicians: db.prepare(
           `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
-           WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1`
+           WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.account_status = 'Active'`
         ).get(dcId).c,
       };
     });
@@ -1152,7 +1322,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
   ).all(user.id);
   res.json({
     role: user.role,
-    availability: db.prepare('SELECT availability FROM users WHERE id = ?').get(user.id).availability,
+    availability: db.prepare('SELECT availability FROM users WHERE id = ?').get(user.id).availability === 'online' ? 'ON_SHIFT' : 'OFF_SHIFT',
     totals: {
       assigned: count(),
       new: count("AND status = 'New'"),

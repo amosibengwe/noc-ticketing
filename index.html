@@ -242,6 +242,12 @@
             <select id="userDcFilter" aria-label="Filter by data centre">
               <option value="">All data centres</option>
             </select>
+            <select id="userStatusFilter" aria-label="Filter by account status">
+              <option value="">All account statuses</option>
+              <option value="Active">Active</option>
+              <option value="Inactive">Inactive</option>
+              <option value="Disabled">Disabled</option>
+            </select>
           </section>
           <div class="table-card">
             <div class="table-head"><h2>Users</h2><span id="userCount" class="muted"></span></div>
@@ -252,9 +258,9 @@
                     <th>Name</th>
                     <th>Email</th>
                     <th>Role</th>
-                    <th>Data centres</th>
-                    <th>Availability</th>
-                    <th>Status</th>
+                    <th>Data centre</th>
+                    <th>Shift</th>
+                    <th>Account</th>
                     <th>Last login</th>
                     <th>Actions</th>
                   </tr>
@@ -262,6 +268,7 @@
                 <tbody id="userRows"></tbody>
               </table>
             </div>
+            <div id="userPager" class="pager"></div>
           </div>
         </section>
 
@@ -567,7 +574,7 @@
       <div class="modal-head">
         <div>
           <h2 id="userModalTitle">Add user</h2>
-          <p class="modal-sub">The user receives a one-time setup link to choose their own password.</p>
+          <p class="modal-sub">Send a one-time setup link, or set an initial password. New technicians start OFF SHIFT.</p>
         </div>
         <button class="icon-btn" type="button" data-close="modalUser" aria-label="Close">×</button>
       </div>
@@ -576,6 +583,9 @@
         <div class="form-grid">
           <label class="field">Full name <span class="req">*</span>
             <input id="uName" placeholder="e.g. Jane Mwangi" />
+          </label>
+          <label class="field">Username <span class="req">*</span>
+            <input id="uUsername" placeholder="e.g. jane.mwangi" autocomplete="off" />
           </label>
           <label class="field">Email <span class="req">*</span>
             <input id="uEmail" type="email" placeholder="name@company.com" />
@@ -588,14 +598,28 @@
               <option value="super_admin" class="admin-only-option">Super Administrator</option>
             </select>
           </label>
-          <label class="field">Availability
-            <select id="uAvailability">
-              <option value="offline">Offline</option>
-              <option value="online">Online</option>
+          <label class="field">Account status
+            <select id="uAccountStatus">
+              <option value="Active">Active</option>
+              <option value="Inactive">Inactive</option>
+              <option value="Disabled">Disabled</option>
             </select>
           </label>
-          <div class="field span-2">Assigned data centres
-            <div id="uDcList" class="check-grid"></div>
+          <label class="field">Availability
+            <select id="uAvailability" disabled>
+              <option value="OFF_SHIFT">OFF SHIFT</option>
+              <option value="ON_SHIFT">ON SHIFT</option>
+            </select>
+          </label>
+          <label class="field">Password (optional)
+            <input id="uPassword" type="password" autocomplete="new-password" placeholder="Leave blank for setup link" />
+          </label>
+          <label class="field">Confirm password
+            <input id="uConfirm" type="password" autocomplete="new-password" />
+          </label>
+          <div class="field span-2" id="uDcField">Assigned data centre
+            <select id="uDc"></select>
+            <span class="small-note">Technicians are scoped to one site. NOC Engineers cover all sites.</span>
           </div>
         </div>
         <div class="modal-foot">
