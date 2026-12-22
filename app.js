@@ -327,13 +327,6 @@ async function boot() {
     showLogin();
   });
 
-  // "Sign in as Admin" opens the admin login. It never bypasses authentication:
-  // the same form still requires valid administrator credentials.
-  $('#btnAdminLogin').addEventListener('click', () => {
-    $('#adminHint').classList.remove('hidden');
-    $('#loginEmail').focus();
-  });
-
   $('#setupForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const err = $('#setupError');

@@ -1532,17 +1532,6 @@ button { cursor: pointer; }
 .brand-logo-btn:hover { opacity: 0.85; }
 .brand-logo-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .brand-text-btn { flex-direction: column; align-items: flex-start; gap: 0; text-align: left; }
-
-/* ---------- Admin sign-in ---------- */
-
-.auth-admin { margin-top: 2px; }
-.auth-admin-hint {
-  border: 1px dashed var(--line-2);
-  border-radius: 9px;
-  padding: 8px 11px;
-  font-size: 11.5px;
-  color: var(--accent);
-}
 @media (max-width: 720px) { .brand-img { height: 28px; } .brand-img.large { height: 40px; } }
 
 /* ---------- User management ---------- */
