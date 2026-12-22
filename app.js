@@ -10,8 +10,8 @@
 
 const MINUTE = 60 * 1000;
 
-const STATUSES = ['New', 'Acknowledged', 'In Progress', 'Resolved', 'Closed'];
-const STATUS_RANK = { New: 0, Acknowledged: 1, 'In Progress': 2, Resolved: 3, Closed: 4 };
+const STATUSES = ['Open', 'Pending close', 'Pending reminder', 'Closed'];
+const STATUS_RANK = { Open: 0, 'Pending close': 1, 'Pending reminder': 2, Closed: 3 };
 
 const ROLE_LABELS = {
   super_admin: 'Super Administrator',
@@ -142,7 +142,10 @@ function debounce(fn, ms = 250) {
 
 const SEV_CLASS = { P1: 'sev-p1', P2: 'sev-p2', P3: 'sev-p3', P4: 'sev-p4' };
 const STATUS_CLASS = {
-  New: 'st-new', Acknowledged: 'st-ack', 'In Progress': 'st-prog', Resolved: 'st-res', Closed: 'st-closed',
+  Open: 'st-open',
+  'Pending close': 'st-pending-close',
+  'Pending reminder': 'st-pending-reminder',
+  Closed: 'st-closed',
 };
 const sevClass = (s) => SEV_CLASS[s] || 'sev-p3';
 const statusClass = (s) => STATUS_CLASS[s] || 'st-new';
@@ -661,9 +664,9 @@ async function renderDashboard() {
     const t = data.totals;
     cards = [
       stat('My tickets', '▤', t.assigned, 'Assigned to me'),
-      stat('New', '◷', t.new, 'Awaiting acknowledgement', t.new ? 'warn' : ''),
-      stat('Acknowledged', '◔', t.acknowledged, 'Accepted, not started'),
-      stat('In progress', '◑', t.inProgress, 'Being worked on'),
+      stat('Open', '◷', t.open, 'Needs work', t.open ? 'warn' : ''),
+      stat('Pending close', '◔', t.pendingClose, 'Awaiting closure'),
+      stat('Pending reminder', '◑', t.pendingReminder, 'Parked with a reminder'),
       stat('Resolved', '✓', t.resolved, 'Resolved or closed', 'ok'),
       stat('Critical', '⚠', t.critical, 'P1/P2 on my plate', t.critical ? 'warn' : ''),
     ].join('');
@@ -883,8 +886,12 @@ function renderTicketSide(t) {
   const allowedStatuses = canModify
     ? canAssign
       ? STATUSES
-      : ['New', 'Acknowledged', 'In Progress', 'Resolved'].filter((s) => {
-        const allowed = { New: ['Acknowledged'], Acknowledged: ['In Progress'], 'In Progress': ['Resolved'] };
+      : ['Open', 'Pending close', 'Pending reminder'].filter((s) => {
+        const allowed = {
+          Open: ['Pending close', 'Pending reminder'],
+          'Pending close': ['Open'],
+          'Pending reminder': ['Open'],
+        };
         return s === t.status || (allowed[t.status] || []).includes(s);
       })
     : [];
@@ -902,6 +909,11 @@ function renderTicketSide(t) {
       ${canModify
         ? `<select data-field="status" aria-label="Change status">${statusOptions}</select>`
         : `<div class="side-value"><span class="status ${statusClass(t.status)}">${esc(t.status)}</span></div>`}
+      ${t.status === 'Pending reminder' && canModify ? `
+        <label class="small-note" for="pendingUntilInput">Remind at</label>
+        <input type="datetime-local" id="pendingUntilInput" class="side-input"
+               value="${t.pendingUntil ? toLocalInput(new Date(t.pendingUntil)) : ''}" />
+        <button class="btn small ghost" data-action="save-reminder" type="button">Update reminder</button>` : ''}
     </div>
 
     <div class="side-group">
@@ -927,6 +939,15 @@ function renderTicketSide(t) {
         <span class="chip">${esc(t.category)}</span>
         <span class="chip">${esc(t.team)}</span>
       </div>
+      <div class="assignee-chips">
+        ${(t.taggedUsers || []).map((u) => `
+          <span class="assignee-chip">${esc(u.name)}
+            <span class="small-note">${esc(roleLabel(u.role))}</span>
+            ${mayTag(t) ? `<button type="button" data-remove-tag="${esc(u.id)}" aria-label="Remove tag ${esc(u.name)}">×</button>` : ''}
+          </span>`).join('')}
+        ${(t.taggedUsers || []).length ? '' : '<span class="small-note">Nobody tagged yet.</span>'}
+      </div>
+      ${mayTag(t) ? `<select id="addTagSelect" data-field="add-tag" aria-label="Tag a user"><option value="">Tag a user…</option></select>` : ''}
     </div>
 
     <div class="side-group">
@@ -964,6 +985,22 @@ function renderTicketSide(t) {
             .map((tech) => `<option value="${esc(tech.id)}">${esc(tech.name)} · ${esc(availLabel(tech.availability))} · ${tech.activeTickets} active</option>`).join('');
       }).catch(() => { /* no access - nothing to list */ });
   }
+
+  if (mayTag() && $('#addTagSelect')) {
+    api('GET', '/api/users/taggable')
+      .then((users) => {
+        const sel = $('#addTagSelect');
+        if (!sel) return;
+        const tagged = new Set((t.taggedUsers || []).map((u) => u.id));
+        sel.innerHTML = '<option value="">Tag a user…</option>' +
+          users.filter((u) => !tagged.has(u.id))
+            .map((u) => `<option value="${esc(u.id)}">${esc(u.name)} · ${esc(roleLabel(u.role))}</option>`).join('');
+      }).catch(() => { /* nothing to list */ });
+  }
+}
+
+function mayTag() {
+  return Boolean(S.permissions.canModifyTickets || S.permissions.isManagement);
 }
 
 async function sendReply() {
@@ -1887,25 +1924,48 @@ function initEvents() {
   });
 
   $('#view-ticket').addEventListener('click', async (e) => {
-    const btn = e.target.closest('[data-action], [data-remove-assignee]');
+    const btn = e.target.closest('[data-action], [data-remove-assignee], [data-remove-tag]');
     if (!btn || !S.ticket) return;
     if (btn.dataset.removeAssignee) {
       const ids = (S.ticket.assignees || []).map((a) => a.id).filter((id) => id !== btn.dataset.removeAssignee);
       return patchTicket({ assigneeIds: ids });
     }
+    if (btn.dataset.removeTag) {
+      try {
+        S.ticket = await api('DELETE', `/api/tickets/${S.ticket.id}/tags/${btn.dataset.removeTag}`);
+        renderTicketView();
+        toast('Tag removed');
+      } catch (ex) { toast(ex.message); }
+      return;
+    }
     if (btn.dataset.action === 'notify') openNotify(S.ticket.id);
     else if (btn.dataset.action === 'save-resolution') patchTicket({ resolutionNotes: $('#resolutionNotes').value.trim() });
     else if (btn.dataset.action === 'toggle-subscribe') toggleSubscribe();
+    else if (btn.dataset.action === 'save-reminder') {
+      const value = $('#pendingUntilInput') ? $('#pendingUntilInput').value : '';
+      patchTicket({ pendingUntil: value ? new Date(value).toISOString() : null });
+    }
   });
 
-  $('#view-ticket').addEventListener('change', (e) => {
+  $('#view-ticket').addEventListener('change', async (e) => {
     const el = e.target.closest('[data-field]');
     if (!el || !S.ticket) return;
-    if (el.dataset.field === 'status') patchTicket({ status: el.value });
-    else if (el.dataset.field === 'severity') patchTicket({ severity: el.value });
+    if (el.dataset.field === 'status') {
+      const payload = { status: el.value };
+      if (el.value === 'Pending reminder' && $('#pendingUntilInput') && $('#pendingUntilInput').value) {
+        payload.pendingUntil = new Date($('#pendingUntilInput').value).toISOString();
+      }
+      patchTicket(payload);
+    } else if (el.dataset.field === 'severity') patchTicket({ severity: el.value });
     else if (el.dataset.field === 'add-assignee' && el.value) {
       const ids = (S.ticket.assignees || []).map((a) => a.id);
       patchTicket({ assigneeIds: [...ids, el.value] });
+    } else if (el.dataset.field === 'add-tag' && el.value) {
+      try {
+        S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/tags`, { userId: el.value });
+        renderTicketView();
+        toast('User tagged');
+      } catch (ex) { toast(ex.message); }
     }
   });
 

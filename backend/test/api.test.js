@@ -248,18 +248,24 @@ async function main() {
     check('other technician cannot open it directly', (await api('GET', `/api/tickets/${ticket1Id}`, undefined, tech2)).status === 403);
 
     console.log('\n[8] Technician ticket workflow');
-    check('technician acknowledges',
-      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Acknowledged' }, tech1)).json.status === 'Acknowledged');
-    check('technician starts work',
-      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'In Progress' }, tech1)).json.status === 'In Progress');
-    check('resolving without resolution details is rejected',
-      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Resolved' }, tech1)).status === 400);
-    const resolved = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Resolved', resolutionNotes: 'Bypass cleared, UPS back online' }, tech1);
-    check('technician resolves with resolution details', resolved.json.status === 'Resolved' && Boolean(resolved.json.resolvedAt));
-    check('technician cannot skip to Closed',
+    check('moving to Pending close without resolution details is rejected',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close' }, tech1)).status === 400);
+    const pendingClose = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close', resolutionNotes: 'Bypass cleared, UPS back online' }, tech1);
+    check('technician sets Pending close with resolution details',
+      pendingClose.json.status === 'Pending close' && Boolean(pendingClose.json.resolvedAt));
+    check('technician cannot set Closed',
       (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, tech1)).status === 403);
+    check('technician can reopen a Pending close ticket',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Open' }, tech1)).json.status === 'Open');
     const note = await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'Checked battery strings, all healthy' }, tech1);
     check('technician adds an investigation note', note.status === 200 && note.json.activity.some((a) => a.type === 'note'));
+
+    const reminder = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending reminder' }, eng);
+    check('Pending reminder stores a reminder time',
+      reminder.json.status === 'Pending reminder' && Boolean(reminder.json.pendingUntil));
+    const reminderEdit = await api('PATCH', `/api/tickets/${ticket1Id}`, { pendingUntil: '2030-01-01T10:00:00.000Z' }, eng);
+    check('the reminder time can be updated on its own', reminderEdit.json.pendingUntil === '2030-01-01T10:00:00.000Z');
+
     const engClose = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, eng);
     check('engineer closes the ticket', engClose.json.status === 'Closed');
     const history = await api('GET', `/api/tickets/${ticket1Id}`, undefined, amos);
@@ -354,7 +360,7 @@ async function main() {
     const legacyPayload = {
       tickets: [{
         id: 'NOC-2025-0007', title: 'Legacy UPS alarm', system: 'UPS-01', site: 'Test DC Alpha',
-        severity: 'P2', status: 'In Progress', assignee: 'Tom Technician', category: 'Power',
+        severity: 'P2', status: 'Pending close', assignee: 'Tom Technician', category: 'Power',
         createdAt: '2025-11-01T10:00:00.000Z', acknowledgedAt: '2025-11-01T10:05:00.000Z',
         description: 'Old ticket from localStorage',
       }],
@@ -366,7 +372,7 @@ async function main() {
     check('legacy migration is idempotent (no duplicates)', legacyAgain.json.created === 0 && legacyAgain.json.skipped === 1);
     const legacyRows = await api('GET', '/api/tickets?search=Legacy%20UPS', undefined, amos);
     check('migrated ticket keeps its status and assignee',
-      legacyRows.json.length === 1 && legacyRows.json[0].status === 'In Progress' && legacyRows.json[0].assigneeName === 'Tom Technician');
+      legacyRows.json.length === 1 && legacyRows.json[0].status === 'Pending close' && legacyRows.json[0].assigneeName === 'Tom Technician');
     check('engineers cannot run the legacy import', (await api('POST', '/api/tickets/import', legacyPayload, eng)).status === 403);
 
     const gui = await api('GET', '/');
@@ -471,6 +477,19 @@ async function main() {
       (await api('POST', `/api/tickets/${ticket1Id}/subscribe`, {}, cust)).status === 403);
     check('customer cannot reply to a ticket',
       (await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'hi' }, cust)).status === 403);
+
+    console.log('\n[20] User tags on tickets');
+    const tagRes = await api('POST', `/api/tickets/${ticket1Id}/tags`, { userId: tech1Id }, eng);
+    check('engineer tags a user on the ticket',
+      tagRes.status === 200 && (tagRes.json.taggedUsers || []).some((u) => u.id === tech1Id));
+    const taggable = await api('GET', '/api/users/taggable', undefined, eng);
+    check('taggable users list includes supervisors, management and technicians',
+      taggable.status === 200 && taggable.json.some((u) => u.role === 'super_admin')
+      && taggable.json.some((u) => u.role === 'management') && taggable.json.some((u) => u.role === 'technician'));
+    check('tag can be removed',
+      (await api('DELETE', `/api/tickets/${ticket1Id}/tags/${tech1Id}`, undefined, eng)).json.taggedUsers.length === 0);
+    check('customer cannot tag users',
+      (await api('POST', `/api/tickets/${ticket1Id}/tags`, { userId: tech1Id }, cust)).status === 403);
   } finally {
     child.kill();
   }

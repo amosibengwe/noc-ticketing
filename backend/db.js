@@ -221,8 +221,9 @@ db.exec(`
     location        TEXT NOT NULL DEFAULT '',
     impact          TEXT NOT NULL DEFAULT '',
     severity        TEXT NOT NULL DEFAULT 'P3' CHECK (severity IN ('P1','P2','P3','P4')),
-    status          TEXT NOT NULL DEFAULT 'New'
-                    CHECK (status IN ('New','Acknowledged','In Progress','Resolved','Closed')),
+    status          TEXT NOT NULL DEFAULT 'Open'
+                    CHECK (status IN ('Open','Pending close','Pending reminder','Closed')),
+    pending_until   TEXT,
     source          TEXT NOT NULL DEFAULT 'Manual',
     team            TEXT NOT NULL DEFAULT 'NOC Team',
     data_centre_id  TEXT REFERENCES data_centres(id) ON DELETE SET NULL,
@@ -241,6 +242,14 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS ticket_assignees (
     ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
     user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (ticket_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS ticket_user_tags (
+    ticket_id  INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    tagged_by  TEXT,
+    created_at TEXT NOT NULL,
     PRIMARY KEY (ticket_id, user_id)
   );
 
@@ -423,6 +432,82 @@ function migrateRolesAndAvailability() {
 }
 
 migrateRolesAndAvailability();
+
+// v3.2 - ticket lifecycle states (Open / Pending close / Pending reminder / Closed)
+// plus the pending-reminder time. Existing states are mapped forward; timestamps
+// (acknowledged/resolved/closed) are preserved.
+function migrateTicketStates() {
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'tickets'").get()?.sql || '';
+  const needsRebuild = sql.includes("'New'") || sql.includes("'In Progress'");
+
+  if (needsRebuild) {
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE tickets_new (
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          number          TEXT NOT NULL UNIQUE,
+          title           TEXT NOT NULL,
+          description     TEXT NOT NULL DEFAULT '',
+          system          TEXT NOT NULL DEFAULT '',
+          category        TEXT NOT NULL DEFAULT 'Other',
+          location        TEXT NOT NULL DEFAULT '',
+          impact          TEXT NOT NULL DEFAULT '',
+          severity        TEXT NOT NULL DEFAULT 'P3' CHECK (severity IN ('P1','P2','P3','P4')),
+          status          TEXT NOT NULL DEFAULT 'Open'
+                          CHECK (status IN ('Open','Pending close','Pending reminder','Closed')),
+          pending_until   TEXT,
+          source          TEXT NOT NULL DEFAULT 'Manual',
+          team            TEXT NOT NULL DEFAULT 'NOC Team',
+          data_centre_id  TEXT REFERENCES data_centres(id) ON DELETE SET NULL,
+          created_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+          assignee_id     TEXT REFERENCES users(id) ON DELETE SET NULL,
+          aiva_alarm_id   TEXT,
+          detected_at     TEXT,
+          created_at      TEXT NOT NULL,
+          updated_at      TEXT NOT NULL,
+          acknowledged_at TEXT,
+          resolved_at     TEXT,
+          closed_at       TEXT,
+          resolution_notes TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO tickets_new (id, number, title, description, system, category, location, impact,
+                                 severity, status, pending_until, source, team, data_centre_id,
+                                 created_by, assignee_id, aiva_alarm_id, detected_at, created_at,
+                                 updated_at, acknowledged_at, resolved_at, closed_at, resolution_notes)
+        SELECT id, number, title, description, system, category, location, impact, severity,
+               CASE status
+                 WHEN 'New' THEN 'Open'
+                 WHEN 'Acknowledged' THEN 'Open'
+                 WHEN 'In Progress' THEN 'Open'
+                 WHEN 'Resolved' THEN 'Pending close'
+                 WHEN 'Closed' THEN 'Closed'
+                 ELSE 'Open'
+               END,
+               NULL, source, team, data_centre_id, created_by, assignee_id, aiva_alarm_id,
+               detected_at, created_at, updated_at, acknowledged_at, resolved_at, closed_at, resolution_notes
+        FROM tickets;
+        DROP TABLE tickets;
+        ALTER TABLE tickets_new RENAME TO tickets;
+        CREATE INDEX IF NOT EXISTS idx_tickets_dc       ON tickets(data_centre_id);
+        CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id);
+        CREATE INDEX IF NOT EXISTS idx_tickets_status   ON tickets(status);
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      db.exec('PRAGMA foreign_keys = ON');
+      throw err;
+    }
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+
+  const cols = db.prepare('PRAGMA table_info(tickets)').all().map((c) => c.name);
+  if (!cols.includes('pending_until')) db.exec('ALTER TABLE tickets ADD COLUMN pending_until TEXT');
+}
+
+migrateTicketStates();
 
 /* ---------- seeding ---------- */
 

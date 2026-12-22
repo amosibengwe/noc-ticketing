@@ -1880,3 +1880,21 @@ button { cursor: pointer; }
 }
 .brand-wordmark { font-size: 19px; line-height: 1; }
 .auth-product { font-size: 18px; }
+
+/* ---------- v3.3 ticket states & user tags ---------- */
+
+.st-open { color: #fca5a5; background: rgba(248, 113, 113, 0.10); border-color: rgba(248, 113, 113, 0.30); }
+.st-pending-close { color: var(--p3); background: rgba(255, 209, 102, 0.10); border-color: rgba(255, 209, 102, 0.28); }
+.st-pending-reminder { color: var(--p4); background: rgba(76, 201, 240, 0.10); border-color: rgba(76, 201, 240, 0.28); }
+
+.side-input {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 9px;
+  color: var(--text);
+  outline: none;
+  width: 100%;
+}
+.side-input:focus { border-color: var(--accent); }
+.side-group .btn { align-self: flex-start; }

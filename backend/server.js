@@ -1,4 +1,4 @@
-/* ============================================================
+﻿/* ============================================================
    NOC Desk backend - REST API + static GUI server
    Centralized multi-user NOC ticketing with RBAC, audit log,
    data-centre scoping and the AIVA integration.
@@ -53,7 +53,7 @@ app.use((req, res, next) => {
 
 const asyncH = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const USER_ROLES = ['super_admin', 'admin', 'noc_operator', 'technician', 'management', 'customer', 'client'];
-const STATUSES = ['New', 'Acknowledged', 'In Progress', 'Resolved', 'Closed'];
+const STATUSES = ['Open', 'Pending close', 'Pending reminder', 'Closed'];
 
 /* ============================================================
    serializers
@@ -156,6 +156,7 @@ function ticketPublic(row, { withActivity = false } = {}) {
     impact: row.impact,
     severity: row.severity,
     status: row.status,
+    pendingUntil: row.pending_until || null,
     source: row.source,
     team: row.team,
     dataCentreId: row.data_centre_id,
@@ -174,6 +175,10 @@ function ticketPublic(row, { withActivity = false } = {}) {
     closedAt: row.closed_at,
     resolutionNotes: row.resolution_notes || '',
     assignees: assigneesOf(row.id),
+    taggedUsers: db.prepare(
+      `SELECT u.id, u.name, u.role FROM ticket_user_tags tt JOIN users u ON u.id = tt.user_id
+       WHERE tt.ticket_id = ? ORDER BY u.name`
+    ).all(row.id),
   };
   if (withActivity) {
     t.activity = db.prepare(
@@ -409,7 +414,7 @@ app.get('/api/users/technicians', requireAuth, requireRole(['noc_operator', 'adm
   ).all(dataCentreId);
 
   const workload = db.prepare(
-    `SELECT COUNT(*) AS c FROM tickets WHERE assignee_id = ? AND status NOT IN ('Resolved','Closed')`
+    `SELECT COUNT(*) AS c FROM tickets WHERE assignee_id = ? AND status != 'Closed'`
   );
   res.json(rows.map((u) => ({
     ...userRow(u),
@@ -729,7 +734,7 @@ function dcWithCounts(row, user) {
        AND u.account_status = 'Active' AND u.availability = 'onsite'`
   ).get(row.id).c;
   const openTickets = db.prepare(
-    "SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status NOT IN ('Resolved','Closed')"
+    "SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status != 'Closed'"
   ).get(row.id).c;
   const activeAlarms = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE data_centre_id = ? AND is_cleared = 0').get(row.id).c;
   const aivaCfg = aiva.getAivaConfig();
@@ -876,6 +881,49 @@ app.delete('/api/tickets/:id/subscribe', requireAuth, (req, res) => {
   res.json({ subscribed: false });
 });
 
+/* ---------- user tags ---------- */
+
+const TAGGABLE_ROLES = ['super_admin', 'admin', 'noc_operator', 'management', 'technician'];
+
+app.get('/api/users/taggable', requireAuth, (req, res) => {
+  const rows = db.prepare(
+    `SELECT id, name, role FROM users
+     WHERE active = 1 AND account_status = 'Active'
+       AND role IN (${TAGGABLE_ROLES.map(() => '?').join(',')})
+     ORDER BY name`
+  ).all(...TAGGABLE_ROLES);
+  res.json(rows);
+});
+
+app.post('/api/tickets/:id/tags', requireAuth, (req, res) => {
+  const row = getTicketRow(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Ticket not found' });
+  const mayTag = canWorkOnTicket(req.user, row) || req.user.role === 'management';
+  if (!mayTag) return res.status(403).json({ error: 'No access to tag this ticket' });
+
+  const userId = String((req.body || {}).userId || '');
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  if (!target || !TAGGABLE_ROLES.includes(target.role)) {
+    return res.status(400).json({ error: 'That user cannot be tagged' });
+  }
+  db.prepare('INSERT OR IGNORE INTO ticket_user_tags (ticket_id, user_id, tagged_by, created_at) VALUES (?, ?, ?, ?)')
+    .run(row.id, userId, req.user.id, now());
+  addActivity(row.id, req.user, 'tag', `Tagged ${target.name} (${target.role})`);
+  res.json(ticketPublic(getTicketRow(row.id), { withActivity: true }));
+});
+
+app.delete('/api/tickets/:id/tags/:userId', requireAuth, (req, res) => {
+  const row = getTicketRow(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Ticket not found' });
+  const mayTag = canWorkOnTicket(req.user, row) || req.user.role === 'management';
+  if (!mayTag) return res.status(403).json({ error: 'No access to tag this ticket' });
+
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.userId);
+  db.prepare('DELETE FROM ticket_user_tags WHERE ticket_id = ? AND user_id = ?').run(row.id, req.params.userId);
+  if (target) addActivity(row.id, req.user, 'tag', `Removed tag for ${target.name}`);
+  res.json(ticketPublic(getTicketRow(row.id), { withActivity: true }));
+});
+
 function validateAssignees(actor, dcId, userIds) {
   const ids = [...new Set((userIds || []).filter(Boolean))];
   const users = ids.map((id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id));
@@ -908,7 +956,7 @@ app.post('/api/tickets', requireAuth, requireRole(['noc_operator', 'admin', 'sup
     const result = db.prepare(
       `INSERT INTO tickets (number, title, description, system, category, location, impact, severity, status, source, team,
                             data_centre_id, created_by, assignee_id, aiva_alarm_id, detected_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'New', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
     ).run(
       number, String(title).trim(), String(description), String(system).trim(),
       body.category || 'Other', body.location || '', body.impact || '',
@@ -968,7 +1016,7 @@ app.post('/api/tickets/from-alarms', requireAuth, requireRole(['noc_operator', '
       const result = db.prepare(
         `INSERT INTO tickets (number, title, description, system, category, location, impact, severity, status, source, team,
                               data_centre_id, created_by, assignee_id, aiva_alarm_id, detected_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, '', ?, ?, 'New', 'AIVA monitoring', ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, 'Open', 'AIVA monitoring', ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         number, title, description, alarm.device_name || 'AIVA device', alarm.category || 'Other',
         alarm.site_name || '', alarm.severity || 'P3', alarm.team || 'NOC Team', dataCentreId,
@@ -1014,18 +1062,35 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
 
   // status
   if (body.status !== undefined && body.status !== t.status) {
-    if (!STATUSES.includes(body.status)) return res.status(400).json({ error: 'Invalid status' });
+    if (!STATUSES.includes(body.status)) return res.status(400).json({ error: 'Invalid state' });
     if (technician) {
-      const allowed = { New: ['Acknowledged'], Acknowledged: ['In Progress'], 'In Progress': ['Resolved'] };
+      const allowed = {
+        Open: ['Pending close', 'Pending reminder'],
+        'Pending close': ['Open'],
+        'Pending reminder': ['Open'],
+      };
       if (!(allowed[t.status] || []).includes(body.status)) {
         return res.status(403).json({ error: `Technicians cannot move a ticket from ${t.status} to ${body.status}` });
       }
     }
-    if (body.status === 'Resolved' && !(body.resolutionNotes || t.resolution_notes)) {
-      return res.status(400).json({ error: 'Add resolution details before resolving the ticket' });
+    if (body.status === 'Pending close' && !(body.resolutionNotes || t.resolution_notes)) {
+      return res.status(400).json({ error: 'Add resolution details before moving the ticket to Pending close' });
     }
     changes.status = body.status;
-    activity.push(['status', `Status changed ${t.status} → ${body.status}`]);
+    if (body.status === 'Pending reminder') {
+      const until = body.pendingUntil ? new Date(body.pendingUntil) : new Date(Date.now() + 3600 * 1000);
+      if (Number.isNaN(until.getTime())) return res.status(400).json({ error: 'Invalid reminder time' });
+      changes.pendingUntil = until.toISOString();
+    }
+    activity.push(['status', `State changed ${t.status} → ${body.status}`]);
+  }
+
+  // Reminder time can also be changed on its own while in Pending reminder.
+  if (body.pendingUntil !== undefined && body.status === undefined) {
+    const until = body.pendingUntil ? new Date(body.pendingUntil) : null;
+    if (until && Number.isNaN(until.getTime())) return res.status(400).json({ error: 'Invalid reminder time' });
+    changes.pendingUntil = until ? until.toISOString() : null;
+    activity.push(['status', until ? 'Reminder time updated' : 'Reminder cleared']);
   }
 
   // simple editable fields
@@ -1063,16 +1128,21 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
     if (changes.status !== undefined) {
       const status = changes.status;
       db.prepare('UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?').run(status, now(), t.id);
-      if (status === 'Acknowledged' && !t.acknowledged_at) db.prepare('UPDATE tickets SET acknowledged_at = ? WHERE id = ?').run(now(), t.id);
-      if (status === 'Resolved' || status === 'Closed') {
+      if (!t.acknowledged_at) db.prepare('UPDATE tickets SET acknowledged_at = ? WHERE id = ?').run(now(), t.id);
+      if (status === 'Pending close' || status === 'Closed') {
         if (!t.resolved_at) db.prepare('UPDATE tickets SET resolved_at = ? WHERE id = ?').run(now(), t.id);
       } else {
         db.prepare('UPDATE tickets SET resolved_at = NULL, closed_at = NULL WHERE id = ?').run(t.id);
       }
       if (status === 'Closed') db.prepare('UPDATE tickets SET closed_at = ? WHERE id = ?').run(now(), t.id);
+      db.prepare('UPDATE tickets SET pending_until = ? WHERE id = ?')
+        .run(status === 'Pending reminder' ? (changes.pendingUntil || null) : null, t.id);
+    }
+    if (changes.pendingUntil !== undefined && changes.status === undefined) {
+      db.prepare('UPDATE tickets SET pending_until = ?, updated_at = ? WHERE id = ?').run(changes.pendingUntil, now(), t.id);
     }
     for (const [key, value] of Object.entries(changes)) {
-      if (key === 'status') continue;
+      if (key === 'status' || key === 'pendingUntil') continue;
       const column = {
         title: 'title', description: 'description', category: 'category', location: 'location',
         impact: 'impact', team: 'team', resolutionNotes: 'resolution_notes', severity: 'severity', dataCentreId: 'data_centre_id',
@@ -1154,7 +1224,7 @@ app.post('/api/tickets/import', requireAuth, requireRole(ADMIN_ROLES), (req, res
       const dcId = byName.get(String(legacy.site || '').toLowerCase()) || fallbackDataCentreId || centres[0]?.id;
       if (!dcId) { skipped += 1; continue; }
 
-      const status = STATUSES.includes(legacy.status) ? legacy.status : 'New';
+      const status = STATUSES.includes(legacy.status) ? legacy.status : 'Open';
       const severity = ['P1', 'P2', 'P3', 'P4'].includes(legacy.severity) ? legacy.severity : 'P3';
       const assigneeId = legacy.assignee ? usersByName.get(String(legacy.assignee).toLowerCase()) || null : null;
       const number = nextTicketNumber();
@@ -1179,7 +1249,7 @@ app.post('/api/tickets/import', requireAuth, requireRole(ADMIN_ROLES), (req, res
       if (legacy.assignee && !assigneeId) {
         addActivity(id, req.user, 'status', `Original assignee "${legacy.assignee}" has no matching user - left unassigned`);
       }
-      if (status !== 'New') addActivity(id, req.user, 'status', `Original status preserved: ${status}`);
+      if (status !== 'Open') addActivity(id, req.user, 'status', `Original status preserved: ${status}`);
       created += 1;
     }
   });
@@ -1287,10 +1357,10 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
   ).all().map((a) => ({ id: a.id, ticketNumber: a.number, actor: a.actor_name, text: a.text, ts: a.created_at }));
 
   if (isAdmin(user)) {
-    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status NOT IN ('Resolved','Closed')").get().c;
+    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status != 'Closed'").get().c;
     const total = db.prepare('SELECT COUNT(*) AS c FROM tickets').get().c;
-    const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')").get().c;
-    const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Resolved','Closed')").get().c;
+    const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status != 'Closed'").get().c;
+    const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Pending close','Closed')").get().c;
     const users = db.prepare("SELECT COUNT(*) AS c FROM users WHERE active = 1 AND account_status = 'Active'").get().c;
     const techTotal = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active'").get().c;
     const techOnline = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active' AND availability = 'onsite'").get().c;
@@ -1298,7 +1368,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     const byDc = db.prepare(
       `SELECT dc.id, dc.name, dc.code,
         (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id) AS total,
-        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id AND t.status NOT IN ('Resolved','Closed')) AS open,
+        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id AND t.status != 'Closed') AS open,
         (SELECT COUNT(*) FROM alarms a WHERE a.data_centre_id = dc.id AND a.is_cleared = 0) AS alarms
        FROM data_centres dc ORDER BY dc.name`
     ).all();
@@ -1329,14 +1399,14 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
 
   if (user.role === 'management') {
     const total = db.prepare('SELECT COUNT(*) AS c FROM tickets').get().c;
-    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status NOT IN ('Resolved','Closed')").get().c;
-    const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')").get().c;
-    const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Resolved','Closed')").get().c;
+    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status != 'Closed'").get().c;
+    const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status != 'Closed'").get().c;
+    const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Pending close','Closed')").get().c;
     const alarmsActive = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE is_cleared = 0').get().c;
     const byDc = db.prepare(
       `SELECT dc.id, dc.name, dc.code,
         (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id) AS total,
-        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id AND t.status NOT IN ('Resolved','Closed')) AS open,
+        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id AND t.status != 'Closed') AS open,
         (SELECT COUNT(*) FROM alarms a WHERE a.data_centre_id = dc.id AND a.is_cleared = 0) AS alarms
        FROM data_centres dc ORDER BY dc.name`
     ).all();
@@ -1361,7 +1431,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
         id: dcId,
         name: dc.name,
         alarms: db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE data_centre_id = ? AND is_cleared = 0').get(dcId).c,
-        openTickets: db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status NOT IN ('Resolved','Closed')").get(dcId).c,
+        openTickets: db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status != 'Closed'").get(dcId).c,
         availableTechnicians: db.prepare(
           `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
            WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
@@ -1378,9 +1448,9 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
       role: user.role,
       totals: {
         dataCentres: dcIds.length,
-        openTickets: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND status NOT IN ('Resolved','Closed')`).get(...dcIds).c,
-        unassigned: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND assignee_id IS NULL AND status NOT IN ('Resolved','Closed')`).get(...dcIds).c,
-        critical: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')`).get(...dcIds).c,
+        openTickets: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND status != 'Closed'`).get(...dcIds).c,
+        unassigned: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND assignee_id IS NULL AND status != 'Closed'`).get(...dcIds).c,
+        critical: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND severity IN ('P1','P2') AND status != 'Closed'`).get(...dcIds).c,
         alarmsActive: db.prepare(`SELECT COUNT(*) AS c FROM alarms WHERE ${scope.replace(/data_centre_id/g, 'data_centre_id')} AND is_cleared = 0`).get(...dcIds).c,
         availableTechnicians: perDc.reduce((s, d) => s + d.availableTechnicians, 0),
       },
@@ -1400,11 +1470,12 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     availability: db.prepare('SELECT availability FROM users WHERE id = ?').get(user.id).availability === 'onsite' ? 'ONSITE' : 'OFFSITE',
     totals: {
       assigned: count(),
-      new: count("AND status = 'New'"),
-      acknowledged: count("AND status = 'Acknowledged'"),
-      inProgress: count("AND status = 'In Progress'"),
-      resolved: count("AND status IN ('Resolved','Closed')"),
-      critical: count("AND severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')"),
+      open: count("AND status = 'Open'"),
+      pendingClose: count("AND status = 'Pending close'"),
+      pendingReminder: count("AND status = 'Pending reminder'"),
+      closed: count("AND status = 'Closed'"),
+      resolved: count("AND status IN ('Pending close','Closed')"),
+      critical: count("AND severity IN ('P1','P2') AND status != 'Closed'"),
     },
     dataCentres: dcs.map(dcRow),
     recentActivity: recentActivity.filter((a) => {
@@ -1507,9 +1578,24 @@ app.use((err, req, res, _next) => {
    start
    ============================================================ */
 
+// Pending reminders: when the reminder time is reached the ticket reopens and
+// the assigned technicians are notified.
+function checkPendingReminders() {
+  const due = db.prepare(
+    "SELECT * FROM tickets WHERE status = 'Pending reminder' AND pending_until IS NOT NULL AND pending_until <= ?"
+  ).all(now());
+  for (const t of due) {
+    db.prepare("UPDATE tickets SET status = 'Open', pending_until = NULL, updated_at = ? WHERE id = ?").run(now(), t.id);
+    addActivity(t.id, null, 'status', 'Pending reminder reached - ticket reopened');
+    notify(assigneesOf(t.id).map((a) => a.id), t.id, 'reminder', `Reminder: ${t.number}`, `${t.title} - the reminder time was reached, the ticket is Open again.`);
+  }
+}
+setInterval(checkPendingReminders, 60000).unref();
+
 const server = app.listen(PORT, HOST, () => {
   console.log(`NOC Desk backend listening on http://${HOST}:${PORT}`);
   aiva.startAutoSync(console);
 });
 
 module.exports = { app, server };
+
