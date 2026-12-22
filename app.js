@@ -245,6 +245,7 @@ function closeModal(id) {
   const modal = document.getElementById(id);
   if (!modal) return;
   modal.classList.add('hidden');
+  if (id === 'modalCamera') closeCamera();
   if (!$('.modal-backdrop:not(.hidden)')) document.body.classList.remove('modal-open');
 }
 
@@ -921,6 +922,59 @@ function renderPendingFiles() {
     </span>`).join('');
 }
 
+/* ---------- camera capture ---------- */
+
+let cameraStream = null;
+
+async function openCamera() {
+  $('#attachMenu').classList.add('hidden');
+  $('#cameraError').classList.add('hidden');
+  $('#btnCapture').disabled = true;
+  openModal('modalCamera');
+
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Camera access is not supported in this browser');
+    }
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment' },
+      audio: false,
+    });
+    $('#cameraVideo').srcObject = cameraStream;
+    $('#btnCapture').disabled = false;
+  } catch (err) {
+    $('#cameraError').textContent = `Cannot open the camera: ${err.message}`;
+    $('#cameraError').classList.remove('hidden');
+  }
+}
+
+function closeCamera() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((track) => track.stop());
+    cameraStream = null;
+  }
+  const video = $('#cameraVideo');
+  if (video) video.srcObject = null;
+}
+
+function capturePhoto() {
+  const video = $('#cameraVideo');
+  if (!video || !video.videoWidth) return toast('The camera is not ready yet');
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0);
+  canvas.toBlob((blob) => {
+    if (!blob) return toast('Could not capture the photo');
+    if (blob.size > 10 * 1024 * 1024) return toast('The photo is larger than 10 MB');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    S.pendingFiles.push(new File([blob], `camera-${stamp}.png`, { type: 'image/png' }));
+    renderPendingFiles();
+    closeModal('modalCamera');
+    toast('Photo added to your reply');
+  }, 'image/png');
+}
+
 function renderTicketSide(t) {
   const canModify = S.permissions.canModifyTickets;
   const canAssign = S.permissions.isAdmin || S.permissions.isOperator;
@@ -968,7 +1022,7 @@ function renderTicketSide(t) {
     <div class="side-group">
       <h3>Assigned technicians</h3>
       <div class="assignee-chips">
-        ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" data-remove-assignee="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button>` : ''}</span>`).join('')}
+        ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" class="assignee-tick" data-remove-assignee="${esc(a.id)}" title="Remove ${esc(a.name)}" aria-label="Remove ${esc(a.name)}">✓</button>` : ''}</span>`).join('')}
         ${assignees.length ? '' : '<span class="small-note">No technician assigned.</span>'}
       </div>
       ${canAssign ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>` : ''}
@@ -985,7 +1039,7 @@ function renderTicketSide(t) {
         ${(t.taggedUsers || []).map((u) => `
           <span class="assignee-chip">${esc(u.name)}
             <span class="small-note">${esc(roleLabel(u.role))}</span>
-            ${mayTag(t) ? `<button type="button" data-remove-tag="${esc(u.id)}" aria-label="Remove tag ${esc(u.name)}">×</button>` : ''}
+            ${mayTag(t) ? `<button type="button" class="tag-x" data-remove-tag="${esc(u.id)}" aria-label="Remove tag ${esc(u.name)}">×</button>` : ''}
           </span>`).join('')}
         ${(t.taggedUsers || []).length ? '' : '<span class="small-note">Nobody tagged yet.</span>'}
       </div>
@@ -1989,7 +2043,19 @@ function initEvents() {
   // Ticket page: conversation, composer, side panel
   $('#btnBackToQueue').addEventListener('click', () => { stopTicketPoll(); navigate('tickets'); });
   $('#btnSendReply').addEventListener('click', sendReply);
-  $('#btnAttach').addEventListener('click', () => $('#attachInput').click());
+  $('#btnAttach').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('#attachMenu').classList.toggle('hidden');
+  });
+  $('#menuUpload').addEventListener('click', () => {
+    $('#attachMenu').classList.add('hidden');
+    $('#attachInput').click();
+  });
+  $('#menuCamera').addEventListener('click', openCamera);
+  $('#btnCapture').addEventListener('click', capturePhoto);
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.reply-box')) $('#attachMenu').classList.add('hidden');
+  });
   $('#attachInput').addEventListener('change', (e) => {
     const MAX = 10 * 1024 * 1024;
     for (const file of e.target.files) {
