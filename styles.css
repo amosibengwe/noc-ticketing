@@ -1844,3 +1844,13 @@ button { cursor: pointer; }
   .conversation-wrap { padding: 13px 12px; }
   .ticket-details { padding: 13px 12px; }
 }
+
+/* Fault details: centered and always displayed in capitals */
+.fault-title { font-size: 10px; text-transform: uppercase; letter-spacing: 1.1px; color: var(--faint); text-align: center; margin-bottom: 9px; }
+.fault-details {
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  line-height: 1.7;
+  font-size: 13.5px;
+}
