@@ -1075,8 +1075,16 @@ async function loadAlarms({ silent = false } = {}) {
 }
 
 function renderAlarms() {
-  const rows = S.alarms;
-  $('#alarmCount').textContent = `${rows.length} active alarm${rows.length === 1 ? '' : 's'}`;
+  const PRIORITY_RANK = { Urgent: 0, Critical: 1, Warning: 2, Event: 3 };
+  const rows = [...S.alarms].sort((a, b) => {
+    const pa = PRIORITY_RANK[a.priority] ?? 9;
+    const pb = PRIORITY_RANK[b.priority] ?? 9;
+    if (pa !== pb) return pa - pb;
+    return new Date(b.triggeredAt) - new Date(a.triggeredAt);
+  });
+  const criticalCount = rows.filter((a) => ['Urgent', 'Critical'].includes(a.priority)).length;
+
+  $('#alarmCount').textContent = `${rows.length} active alarm${rows.length === 1 ? '' : 's'}${criticalCount ? ` · ${criticalCount} critical/urgent` : ''}`;
   $('#alarmRows').innerHTML = rows.map((a) => {
     const tracked = Boolean(a.ticketNumber);
     const selected = S.alarmSelection.has(a.id);
@@ -1121,12 +1129,17 @@ function renderAivaStatus() {
   if (!a) { box.innerHTML = ''; return; }
   const sync = S.alarmDcId ? (a.lastByDc || {})[S.alarmDcId] : null;
   const last = sync && sync.at ? sync.at : a.lastSyncAt;
+  const dc = S.dcs.find((d) => d.id === S.alarmDcId);
+  const siteHref = dc && dc.aivaSiteId
+    ? `https://www.aivacloud.net/#/site/${encodeURIComponent(dc.aivaSiteId)}`
+    : '';
   box.innerHTML = `
     <span class="sync-pill ${a.hasToken ? (a.lastError ? 'bad' : 'ok') : 'idle'}">
       ${a.hasToken ? (a.lastError ? '● AIVA connection error' : '● AIVA connected') : '● AIVA token not configured'}
     </span>
     <span>Last sync: ${last ? `${esc(fmtDateTime(last))} (${esc(timeAgo(last))})` : 'never'}</span>
     <span>Auto-sync: ${a.autoSync ? `every ${a.intervalSeconds}s` : 'off'}</span>
+    ${siteHref ? `<a class="aiva-site-link" href="${esc(siteHref)}" target="_blank" rel="noopener">Open ${esc(dc.name)} in AIVA ↗</a>` : ''}
     ${sync && sync.error ? `<span class="sync-pill bad" title="${esc(sync.error)}">${esc(sync.error.slice(0, 90))}</span>` : ''}
     ${!sync || !sync.at ? `<span class="sync-pill idle">This site has not synced yet</span>` : ''}`;
 }
@@ -1429,7 +1442,7 @@ async function renderDcsView() {
       <td>${dc.techniciansOnline}/${dc.technicians} <span class="small-note">online</span></td>
       <td>${dc.openTickets}</td>
       <td>${dc.activeAlarms}</td>
-      <td>${dc.aivaMapped ? `<span class="chip chip-role-technician">${esc(dc.aivaSiteId)}</span>` : '<span class="chip chip-inactive">not mapped</span>'}</td>
+      <td>${dc.aivaMapped ? `<a class="chip chip-role-technician" href="https://www.aivacloud.net/#/site/${encodeURIComponent(dc.aivaSiteId)}" target="_blank" rel="noopener" title="Open in AIVA">${esc(dc.aivaSiteId)} ↗</a>` : '<span class="chip chip-inactive">not mapped</span>'}</td>
       <td>${dc.status === 'active' ? '<span class="chip chip-role-technician">Active</span>' : '<span class="chip chip-inactive">Inactive</span>'}</td>
       <td>
         <div class="row-actions">
