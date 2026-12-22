@@ -1610,3 +1610,14 @@ button { cursor: pointer; }
   color: rgba(232, 239, 252, 0.55);
 }
 .pw-toggle:hover { color: var(--text); background: transparent; }
+
+/* Eye toggle: mid-tone so it stays visible on light (autofill) and dark fields */
+.pw-toggle { color: #64748b; }
+.pw-toggle:hover { color: var(--text); }
+
+/* Keep autofilled inputs dark instead of the browser's white/yellow fill */
+.field input:-webkit-autofill {
+  -webkit-box-shadow: 0 0 0 1000px var(--panel-2) inset;
+  -webkit-text-fill-color: var(--text);
+  caret-color: var(--text);
+}
