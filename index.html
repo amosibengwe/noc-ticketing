@@ -189,7 +189,16 @@
                 <div id="conversation" class="conversation"></div>
 
                 <div id="composer" class="composer hidden">
-                  <textarea id="replyText" rows="3" placeholder="Write a reply… (Ctrl+Enter to send)"></textarea>
+                  <div id="pendingFiles" class="pending-files hidden"></div>
+                  <div class="reply-box">
+                    <button class="composer-plus" id="btnAttach" type="button" title="Attach a file or use the camera" aria-label="Attach a file or use the camera">+</button>
+                    <div id="attachMenu" class="attach-menu hidden">
+                      <button type="button" id="menuUpload"><span aria-hidden="true">▤</span> Upload file</button>
+                      <button type="button" id="menuCamera"><span aria-hidden="true">◉</span> Camera</button>
+                    </div>
+                    <input type="file" id="attachInput" multiple hidden />
+                    <textarea id="replyText" rows="3" placeholder="Write a reply… (Ctrl+Enter to send)"></textarea>
+                  </div>
                   <div class="composer-actions">
                     <span class="small-note" id="composerHint"></span>
                     <button class="btn primary" id="btnSendReply" type="button">Send reply</button>
@@ -807,6 +816,27 @@
       <div class="modal-foot">
         <button type="button" class="btn ghost" data-close="modalLegacy">Cancel</button>
         <button type="button" class="btn primary" id="btnLegacyConfirm">Import tickets</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Camera capture -->
+  <div class="modal-backdrop hidden" id="modalCamera" role="dialog" aria-modal="true" aria-labelledby="cameraTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="cameraTitle">Camera</h2>
+          <p class="modal-sub">Take a photo and attach it to your reply.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalCamera" aria-label="Close">×</button>
+      </div>
+      <div class="camera-stage">
+        <video id="cameraVideo" autoplay playsinline muted></video>
+        <div id="cameraError" class="form-error hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close="modalCamera">Cancel</button>
+        <button class="btn primary" id="btnCapture" type="button" disabled>Take photo</button>
       </div>
     </div>
   </div>

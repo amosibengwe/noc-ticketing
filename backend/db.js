@@ -253,6 +253,18 @@ db.exec(`
     PRIMARY KEY (ticket_id, user_id)
   );
 
+  CREATE TABLE IF NOT EXISTS attachments (
+    id          TEXT PRIMARY KEY,
+    ticket_id   INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    activity_id INTEGER,
+    filename    TEXT NOT NULL,
+    mime        TEXT,
+    size        INTEGER NOT NULL DEFAULT 0,
+    stored_name TEXT NOT NULL,
+    uploaded_by TEXT,
+    created_at  TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS alarms (
     id             TEXT PRIMARY KEY,
     data_centre_id TEXT,

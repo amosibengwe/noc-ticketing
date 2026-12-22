@@ -490,6 +490,39 @@ async function main() {
       (await api('DELETE', `/api/tickets/${ticket1Id}/tags/${tech1Id}`, undefined, eng)).json.taggedUsers.length === 0);
     check('customer cannot tag users',
       (await api('POST', `/api/tickets/${ticket1Id}/tags`, { userId: tech1Id }, cust)).status === 403);
+
+    console.log('\n[21] Attachments');
+    async function uploadFile(cookie, ticketId, name, content, mime) {
+      const form = new FormData();
+      form.append('file', new Blob([content], { type: mime || 'text/plain' }), name);
+      const res = await fetch(`${BASE}/api/tickets/${ticketId}/attachments`, {
+        method: 'POST', headers: { 'x-requested-with': 'noc-desk', cookie }, body: form,
+      });
+      let json = null;
+      try { json = await res.json(); } catch (_) { /* ignore */ }
+      return { status: res.status, json };
+    }
+
+    const uploadCookie = (await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' })).cookie;
+    const upload = await uploadFile(uploadCookie, ticket1Id, 'site-photo.txt', 'rack temperature normal');
+    check('technician uploads an attachment to their ticket', upload.status === 201);
+    const attEntry = (upload.json.activity || []).find((a) => a.type === 'attachment');
+    check('attachment is linked to a conversation entry',
+      Boolean(attEntry) && attEntry.attachments.length === 1 && attEntry.attachments[0].filename === 'site-photo.txt');
+    const attId = attEntry.attachments[0].id;
+
+    const download = await fetch(`${BASE}/api/attachments/${attId}`, { headers: { cookie: uploadCookie } });
+    check('the uploader can download the attachment',
+      download.status === 200 && (await download.text()) === 'rack temperature normal');
+    const tech2Fresh = (await api('POST', '/api/auth/login', { email: 'tina@test.local', password: 'ResetPass123!' })).cookie;
+    check('other users without access cannot download it',
+      (await fetch(`${BASE}/api/attachments/${attId}`, { headers: { cookie: tech2Fresh } })).status === 403);
+    check('customers cannot upload attachments',
+      (await uploadFile(cust, ticket1Id, 'x.txt', 'nope')).status === 403);
+
+    const big = Buffer.alloc(11 * 1024 * 1024, 'a');
+    const tooBig = await uploadFile(uploadCookie, ticket1Id, 'big.bin', big, 'application/octet-stream');
+    check('files over 10 MB are rejected', tooBig.status === 400 && /10 MB/.test(tooBig.json.error || ''));
   } finally {
     child.kill();
   }

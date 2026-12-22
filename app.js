@@ -61,6 +61,7 @@ const S = {
   alarms: [],
   alarmDcId: '',
   alarmSelection: new Set(),
+  pendingFiles: [],
   aiva: null,
   settings: { sla: {}, org: {} },
   dashboard: null,
@@ -244,6 +245,7 @@ function closeModal(id) {
   const modal = document.getElementById(id);
   if (!modal) return;
   modal.classList.add('hidden');
+  if (id === 'modalCamera') closeCamera();
   if (!$('.modal-backdrop:not(.hidden)')) document.body.classList.remove('modal-open');
 }
 
@@ -831,6 +833,7 @@ function renderTicketView() {
   if (canReply) {
     $('#replyText').value = composerValue;
     $('#composerHint').textContent = `Replying as ${S.user.name} · ${roleLabel(S.user.role)}`;
+    renderPendingFiles();
   }
 }
 
@@ -856,27 +859,120 @@ function renderTicketDetails(t) {
 
 function renderConversation(t) {
   const meId = S.user.id;
-  const entries = t.activity || [];
-  $('#conversation').innerHTML = entries.length
-    ? entries.map((a) => {
-      if (a.type === 'note') {
-        const mine = a.actorId === meId;
-        return `
-          <div class="msg ${mine ? 'right' : 'left'}" data-msg-id="${a.id}">
-            <span class="user-avatar" aria-hidden="true">${esc(initials(a.actor))}</span>
-            <div class="msg-body">
-              <div class="msg-head">
-                <strong>${esc(a.actor)}</strong>
-                <span class="chip chip-role-${esc(a.role)}">${esc(roleLabel(a.role))}</span>
-                <span class="msg-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
-              </div>
-              <div class="msg-bubble">${esc(a.text)}</div>
+  // Only real messages are shown: replies and attachments. System events
+  // (state changes, assignments, tags...) are kept in the database and the
+  // live activity panel but are never displayed in the conversation.
+  const messages = (t.activity || []).filter((a) => a.type === 'note' || a.type === 'attachment');
+  $('#conversation').innerHTML = messages.length
+    ? messages.map((a) => {
+      const mine = a.actorId === meId;
+      const files = a.attachments || [];
+      return `
+        <div class="msg ${mine ? 'right' : 'left'}" data-msg-id="${a.id}">
+          <span class="user-avatar" aria-hidden="true">${esc(initials(a.actor))}</span>
+          <div class="msg-body">
+            <div class="msg-head">
+              <strong>${esc(a.actor)}</strong>
+              <span class="chip chip-role-${esc(a.role)}">${esc(roleLabel(a.role))}</span>
+              <span class="msg-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
             </div>
-          </div>`;
-      }
-      return `<div class="sys-line"><span>${esc(a.text)}</span><time title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</time></div>`;
+            ${a.type === 'note' ? `<div class="msg-bubble">${esc(a.text)}</div>` : ''}
+            ${files.map((f) => renderAttachment(f)).join('')}
+          </div>
+        </div>`;
     }).join('')
     : '<p class="muted">No messages yet. Start the conversation below.</p>';
+}
+
+function fmtFileSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function renderAttachment(f) {
+  const url = `/api/attachments/${encodeURIComponent(f.id)}`;
+  const isImage = /^image\/(png|jpeg|gif|webp)$/.test(f.mime || '');
+  if (isImage) {
+    return `<a class="msg-attachment image" href="${url}" target="_blank" rel="noopener">
+      <img src="${url}" alt="${esc(f.filename)}" loading="lazy" />
+      <span class="ma-name">${esc(f.filename)}</span></a>`;
+  }
+  const icon = /^image\//.test(f.mime || '') ? '▣' : /pdf/.test(f.mime || '') ? '◫' : '▤';
+  return `<a class="msg-attachment doc" href="${url}">
+    <span class="ma-icon" aria-hidden="true">${icon}</span>
+    <span class="ma-main">
+      <span class="ma-name">${esc(f.filename)}</span>
+      <span class="ma-size">${fmtFileSize(f.size)}</span>
+    </span>
+    <span class="ma-dl">Download</span></a>`;
+}
+
+function renderPendingFiles() {
+  const box = $('#pendingFiles');
+  if (!box) return;
+  box.classList.toggle('hidden', S.pendingFiles.length === 0);
+  box.innerHTML = S.pendingFiles.map((f, i) => `
+    <span class="pending-file">
+      <span class="pf-icon" aria-hidden="true">${/^image\//.test(f.type) ? '▣' : '▤'}</span>
+      <span class="pf-name" title="${esc(f.name)}">${esc(f.name)}</span>
+      <span class="pf-size">${fmtFileSize(f.size)}</span>
+      <button type="button" data-remove-file="${i}" aria-label="Remove ${esc(f.name)}">×</button>
+    </span>`).join('');
+}
+
+/* ---------- camera capture ---------- */
+
+let cameraStream = null;
+
+async function openCamera() {
+  $('#attachMenu').classList.add('hidden');
+  $('#cameraError').classList.add('hidden');
+  $('#btnCapture').disabled = true;
+  openModal('modalCamera');
+
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Camera access is not supported in this browser');
+    }
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment' },
+      audio: false,
+    });
+    $('#cameraVideo').srcObject = cameraStream;
+    $('#btnCapture').disabled = false;
+  } catch (err) {
+    $('#cameraError').textContent = `Cannot open the camera: ${err.message}`;
+    $('#cameraError').classList.remove('hidden');
+  }
+}
+
+function closeCamera() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((track) => track.stop());
+    cameraStream = null;
+  }
+  const video = $('#cameraVideo');
+  if (video) video.srcObject = null;
+}
+
+function capturePhoto() {
+  const video = $('#cameraVideo');
+  if (!video || !video.videoWidth) return toast('The camera is not ready yet');
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0);
+  canvas.toBlob((blob) => {
+    if (!blob) return toast('Could not capture the photo');
+    if (blob.size > 10 * 1024 * 1024) return toast('The photo is larger than 10 MB');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    S.pendingFiles.push(new File([blob], `camera-${stamp}.png`, { type: 'image/png' }));
+    renderPendingFiles();
+    closeModal('modalCamera');
+    toast('Photo added to your reply');
+  }, 'image/png');
 }
 
 function renderTicketSide(t) {
@@ -926,7 +1022,7 @@ function renderTicketSide(t) {
     <div class="side-group">
       <h3>Assigned technicians</h3>
       <div class="assignee-chips">
-        ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" data-remove-assignee="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button>` : ''}</span>`).join('')}
+        ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" class="assignee-tick" data-remove-assignee="${esc(a.id)}" title="Remove ${esc(a.name)}" aria-label="Remove ${esc(a.name)}">✓</button>` : ''}</span>`).join('')}
         ${assignees.length ? '' : '<span class="small-note">No technician assigned.</span>'}
       </div>
       ${canAssign ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>` : ''}
@@ -943,7 +1039,7 @@ function renderTicketSide(t) {
         ${(t.taggedUsers || []).map((u) => `
           <span class="assignee-chip">${esc(u.name)}
             <span class="small-note">${esc(roleLabel(u.role))}</span>
-            ${mayTag(t) ? `<button type="button" data-remove-tag="${esc(u.id)}" aria-label="Remove tag ${esc(u.name)}">×</button>` : ''}
+            ${mayTag(t) ? `<button type="button" class="tag-x" data-remove-tag="${esc(u.id)}" aria-label="Remove tag ${esc(u.name)}">×</button>` : ''}
           </span>`).join('')}
         ${(t.taggedUsers || []).length ? '' : '<span class="small-note">Nobody tagged yet.</span>'}
       </div>
@@ -1006,12 +1102,27 @@ function mayTag() {
 async function sendReply() {
   if (!S.ticket) return;
   const text = $('#replyText').value.trim();
-  if (!text) return toast('Write a reply first');
+  const files = [...S.pendingFiles];
+  if (!text && !files.length) return toast('Write a reply or attach a file first');
   try {
-    S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
-    renderTicketView();
+    for (const file of files) {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch(`/api/tickets/${S.ticket.id}/attachments`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'noc-desk' },
+        body: form,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((data && data.error) || `Upload failed (${res.status})`);
+      S.ticket = data;
+    }
+    if (text) S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
+    S.pendingFiles = [];
     $('#replyText').value = '';
-    toast('Reply sent');
+    renderTicketView();
+    toast(files.length ? 'Reply sent with attachment(s)' : 'Reply sent');
   } catch (ex) {
     toast(ex.message);
   }
@@ -1699,17 +1810,30 @@ async function renderNotificationsView() {
 
 function renderNotificationList() {
   const items = S.notifications.items || [];
-  $('#notificationList').innerHTML = items.length
-    ? items.map((n) => `
-      <div class="notification-item ${n.readAt ? '' : 'unread'}" data-notif-id="${n.id}">
-        <span class="ni-icon" aria-hidden="true">${n.type === 'assignment' ? '◈' : n.type === 'notify' ? '✉' : '●'}</span>
-        <div class="ni-main">
-          <div class="ni-title">${esc(n.title)}</div>
-          <div class="ni-body">${esc(n.body || '')}</div>
+  if (!items.length) {
+    $('#notificationList').innerHTML = '<div class="notification-empty">You have no notifications yet. Assignments and updates will appear here.</div>';
+    return;
+  }
+
+  const fresh = items.filter((n) => !n.readAt);
+  const opened = items.filter((n) => n.readAt);
+
+  const itemHtml = (n) => `
+    <div class="notification-item ${n.readAt ? 'opened' : 'unread'}" data-notif-id="${n.id}">
+      <span class="ni-icon" aria-hidden="true">${n.type === 'assignment' ? '◈' : n.type === 'notify' ? '✉' : n.type === 'reminder' ? '◷' : '●'}</span>
+      <div class="ni-main">
+        <div class="ni-title">${esc(n.title)}
+          <span class="notif-state ${n.readAt ? 'opened' : 'new'}">${n.readAt ? 'OPENED' : 'NEW'}</span>
         </div>
-        <span class="ni-time">${esc(timeAgo(n.ts))}</span>
-      </div>`).join('')
-    : '<div class="notification-empty">You have no notifications yet. Assignments and updates will appear here.</div>';
+        <div class="ni-body">${esc(n.body || '')}</div>
+      </div>
+      <span class="ni-time">${esc(timeAgo(n.ts))}</span>
+    </div>`;
+
+  $('#notificationList').innerHTML = `
+    ${fresh.length ? `<h3 class="notif-section">New <span class="notif-count-pill">${fresh.length}</span></h3>${fresh.map(itemHtml).join('')}` : ''}
+    ${opened.length ? `<h3 class="notif-section opened">Opened <span class="notif-count-pill">${opened.length}</span></h3>${opened.map(itemHtml).join('')}` : ''}
+  `;
 }
 
 /* ============================================================
@@ -1932,6 +2056,34 @@ function initEvents() {
   // Ticket page: conversation, composer, side panel
   $('#btnBackToQueue').addEventListener('click', () => { stopTicketPoll(); navigate('tickets'); });
   $('#btnSendReply').addEventListener('click', sendReply);
+  $('#btnAttach').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('#attachMenu').classList.toggle('hidden');
+  });
+  $('#menuUpload').addEventListener('click', () => {
+    $('#attachMenu').classList.add('hidden');
+    $('#attachInput').click();
+  });
+  $('#menuCamera').addEventListener('click', openCamera);
+  $('#btnCapture').addEventListener('click', capturePhoto);
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.reply-box')) $('#attachMenu').classList.add('hidden');
+  });
+  $('#attachInput').addEventListener('change', (e) => {
+    const MAX = 10 * 1024 * 1024;
+    for (const file of e.target.files) {
+      if (file.size > MAX) { toast(`${file.name} is larger than 10 MB and was skipped`); continue; }
+      S.pendingFiles.push(file);
+    }
+    e.target.value = '';
+    renderPendingFiles();
+  });
+  $('#pendingFiles').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-remove-file]');
+    if (!btn) return;
+    S.pendingFiles.splice(Number(btn.dataset.removeFile), 1);
+    renderPendingFiles();
+  });
   $('#replyText').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendReply(); }
   });

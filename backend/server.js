@@ -7,10 +7,12 @@
 'use strict';
 
 const path = require('node:path');
+const fs = require('node:fs');
 const express = require('express');
+const multer = require('multer');
 const {
   db, now, newId, tx, audit, getSetting, setSetting,
-  hashPassword, verifyPassword, createSetupToken, hashToken,
+  hashPassword, verifyPassword, createSetupToken, hashToken, DATA_DIR,
 } = require('./db');
 const {
   createSession, cookieOptions, destroySession, attachUser, requireAuth, requireRole,
@@ -54,6 +56,19 @@ app.use((req, res, next) => {
 const asyncH = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const USER_ROLES = ['super_admin', 'admin', 'noc_operator', 'technician', 'management', 'customer', 'client'];
 const STATUSES = ['Open', 'Pending close', 'Pending reminder', 'Closed'];
+
+/* ---------- attachment storage ---------- */
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 } });
+const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function safeExtension(name) {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return /^\.[a-z0-9]{1,10}$/.test(ext) ? ext : '';
+}
 
 /* ============================================================
    serializers
@@ -102,7 +117,7 @@ function actorRef(user) {
 }
 
 function addActivity(ticketId, actor, type, text, message) {
-  db.prepare(
+  const result = db.prepare(
     `INSERT INTO ticket_activity (ticket_id, actor_id, actor_name, type, text, message, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(ticketId, actor ? actor.id : null, actor ? actor.name : 'system', type, text, message || null, now());
@@ -117,6 +132,7 @@ function addActivity(ticketId, actor, type, text, message) {
       `Update: ${ticket ? ticket.number : ticketId}`,
       `${actor ? actor.name : 'System'}: ${text}`);
   }
+  return Number(result.lastInsertRowid);
 }
 
 function notify(userIds, ticketId, type, title, body) {
@@ -181,6 +197,7 @@ function ticketPublic(row, { withActivity = false } = {}) {
     ).all(row.id),
   };
   if (withActivity) {
+    const attachments = db.prepare('SELECT * FROM attachments WHERE ticket_id = ?').all(row.id);
     t.activity = db.prepare(
       `SELECT ta.*, u.role AS actor_role
        FROM ticket_activity ta LEFT JOIN users u ON u.id = ta.actor_id
@@ -188,6 +205,8 @@ function ticketPublic(row, { withActivity = false } = {}) {
     ).all(row.id).map((a) => ({
       id: a.id, actorId: a.actor_id, actor: a.actor_name, role: a.actor_role || 'system',
       type: a.type, text: a.text, message: a.message, ts: a.created_at,
+      attachments: attachments.filter((x) => x.activity_id === a.id)
+        .map((x) => ({ id: x.id, filename: x.filename, mime: x.mime, size: x.size })),
     }));
   }
   return t;
@@ -1179,6 +1198,56 @@ app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
   addActivity(t.id, req.user, 'note', text);
   db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), t.id);
   res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
+});
+
+/* ---------- attachments (max 10 MB, stored on the data volume) ---------- */
+
+app.post('/api/tickets/:id/attachments', requireAuth, (req, res, next) => {
+  upload.single('file')(req, res, (err) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'File is larger than the 10 MB limit' });
+      return res.status(400).json({ error: err.message || 'Upload failed' });
+    }
+    next();
+  });
+}, (req, res) => {
+  const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
+  if (!t) return res.status(404).json({ error: 'Ticket not found' });
+  const mayReply = canWorkOnTicket(req.user, t) || (req.user.role === 'management' && canSeeTicket(req.user, t));
+  if (!mayReply) return res.status(403).json({ error: 'No access to this ticket' });
+  if (!req.file) return res.status(400).json({ error: 'No file received' });
+
+  const id = newId('att');
+  const storedName = id + safeExtension(req.file.originalname);
+  fs.writeFileSync(path.join(UPLOAD_DIR, storedName), req.file.buffer);
+
+  tx(() => {
+    const activityId = addActivity(t.id, req.user, 'attachment', `Attached ${req.file.originalname}`);
+    db.prepare(
+      `INSERT INTO attachments (id, ticket_id, activity_id, filename, mime, size, stored_name, uploaded_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, t.id, activityId, req.file.originalname, req.file.mimetype || 'application/octet-stream',
+      req.file.size, storedName, req.user.id, now());
+    db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), t.id);
+  });
+
+  audit(actorRef(req.user), 'ticket.attachment', 'ticket', t.id, { filename: req.file.originalname, size: req.file.size }, clientIp(req));
+  res.status(201).json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
+});
+
+app.get('/api/attachments/:id', requireAuth, (req, res) => {
+  const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id);
+  if (!att) return res.status(404).json({ error: 'Attachment not found' });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(att.ticket_id);
+  if (!ticket || !canSeeTicket(req.user, ticket)) return res.status(403).json({ error: 'No access to this attachment' });
+
+  const filePath = path.join(UPLOAD_DIR, att.stored_name);
+  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File is missing on the server' });
+
+  const inline = INLINE_IMAGE_TYPES.has(att.mime);
+  res.setHeader('Content-Type', inline ? att.mime : 'application/octet-stream');
+  res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(att.filename)}`);
+  fs.createReadStream(filePath).pipe(res);
 });
 
 app.post('/api/tickets/:id/notify', requireAuth, (req, res) => {
