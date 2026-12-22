@@ -25,7 +25,10 @@
           <input id="loginEmail" type="email" autocomplete="username" placeholder="name@company.com" />
         </label>
         <label class="field">Password
-          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Your password" />
+          <span class="password-wrap">
+            <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Your password" />
+            <button type="button" class="pw-toggle" id="toggleLoginPw" aria-label="Show password">Show</button>
+          </span>
         </label>
         <div id="loginError" class="form-error hidden"></div>
         <button class="btn primary auth-submit" id="loginSubmit" type="submit">Sign in</button>

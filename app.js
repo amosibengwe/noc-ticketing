@@ -327,6 +327,17 @@ async function boot() {
     showLogin();
   });
 
+  // Show / hide the password while typing it.
+  $('#toggleLoginPw').addEventListener('click', () => {
+    const input = $('#loginPassword');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    const btn = $('#toggleLoginPw');
+    btn.textContent = show ? 'Hide' : 'Show';
+    btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    input.focus();
+  });
+
   $('#setupForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const err = $('#setupError');
