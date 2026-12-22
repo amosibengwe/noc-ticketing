@@ -1898,3 +1898,36 @@ button { cursor: pointer; }
 }
 .side-input:focus { border-color: var(--accent); }
 .side-group .btn { align-self: flex-start; }
+
+/* Notifications: clearly separate NEW from OPENED */
+.notif-section {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1.1px;
+  color: var(--accent);
+  margin: 10px 0 2px;
+}
+.notif-section.opened { color: var(--faint); margin-top: 18px; }
+.notif-count-pill {
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 10px;
+  line-height: 16px;
+}
+.notif-state {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  vertical-align: 1px;
+}
+.notif-state.new { color: #03111f; background: var(--accent); }
+.notif-state.opened { color: var(--faint); border: 1px solid var(--line-2); }
+.notification-item.opened { opacity: 0.75; }

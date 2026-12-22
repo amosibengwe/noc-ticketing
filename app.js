@@ -1686,17 +1686,30 @@ async function renderNotificationsView() {
 
 function renderNotificationList() {
   const items = S.notifications.items || [];
-  $('#notificationList').innerHTML = items.length
-    ? items.map((n) => `
-      <div class="notification-item ${n.readAt ? '' : 'unread'}" data-notif-id="${n.id}">
-        <span class="ni-icon" aria-hidden="true">${n.type === 'assignment' ? '◈' : n.type === 'notify' ? '✉' : '●'}</span>
-        <div class="ni-main">
-          <div class="ni-title">${esc(n.title)}</div>
-          <div class="ni-body">${esc(n.body || '')}</div>
+  if (!items.length) {
+    $('#notificationList').innerHTML = '<div class="notification-empty">You have no notifications yet. Assignments and updates will appear here.</div>';
+    return;
+  }
+
+  const fresh = items.filter((n) => !n.readAt);
+  const opened = items.filter((n) => n.readAt);
+
+  const itemHtml = (n) => `
+    <div class="notification-item ${n.readAt ? 'opened' : 'unread'}" data-notif-id="${n.id}">
+      <span class="ni-icon" aria-hidden="true">${n.type === 'assignment' ? '◈' : n.type === 'notify' ? '✉' : n.type === 'reminder' ? '◷' : '●'}</span>
+      <div class="ni-main">
+        <div class="ni-title">${esc(n.title)}
+          <span class="notif-state ${n.readAt ? 'opened' : 'new'}">${n.readAt ? 'OPENED' : 'NEW'}</span>
         </div>
-        <span class="ni-time">${esc(timeAgo(n.ts))}</span>
-      </div>`).join('')
-    : '<div class="notification-empty">You have no notifications yet. Assignments and updates will appear here.</div>';
+        <div class="ni-body">${esc(n.body || '')}</div>
+      </div>
+      <span class="ni-time">${esc(timeAgo(n.ts))}</span>
+    </div>`;
+
+  $('#notificationList').innerHTML = `
+    ${fresh.length ? `<h3 class="notif-section">New <span class="notif-count-pill">${fresh.length}</span></h3>${fresh.map(itemHtml).join('')}` : ''}
+    ${opened.length ? `<h3 class="notif-section opened">Opened <span class="notif-count-pill">${opened.length}</span></h3>${opened.map(itemHtml).join('')}` : ''}
+  `;
 }
 
 /* ============================================================
