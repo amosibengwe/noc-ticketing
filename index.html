@@ -12,6 +12,24 @@
   <div id="authView" class="auth-screen hidden">
     <div class="auth-card">
       <div class="auth-brand">
+        <span class="brand-globe auth-globe" aria-hidden="true">
+          <svg viewBox="0 0 100 100" role="img" aria-label="NOC Desk logo">
+            <defs>
+              <linearGradient id="globeGradAuth" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#22d3ee"/>
+                <stop offset="0.55" stop-color="#0284c7"/>
+                <stop offset="1" stop-color="#1d4ed8"/>
+              </linearGradient>
+            </defs>
+            <g fill="none" stroke="url(#globeGradAuth)" stroke-linecap="round">
+              <circle cx="55" cy="50" r="36" stroke-width="4.5"/>
+              <ellipse cx="55" cy="50" rx="13" ry="36" stroke-width="4.5" transform="rotate(9 55 50)"/>
+              <path d="M16 31 C 32 17, 58 13, 80 22" stroke-width="5"/>
+              <path d="M6 50 C 28 33, 60 29, 89 41" stroke-width="5"/>
+              <path d="M16 68 C 32 54, 58 50, 80 59" stroke-width="5"/>
+            </g>
+          </svg>
+        </span>
         <h1 class="auth-title">Sign in</h1>
         <p class="auth-product">NOC Desk</p>
       </div>

@@ -1621,3 +1621,7 @@ button { cursor: pointer; }
   -webkit-text-fill-color: var(--text);
   caret-color: var(--text);
 }
+
+.auth-globe { width: 58px; height: 58px; margin: 0 auto 12px; }
+
+.auth-globe { display: block; }
