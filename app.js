@@ -64,7 +64,7 @@ const S = {
   audit: [],
   notifications: { unread: 0, items: [] },
   filters: { search: '', status: '', severity: '', site: '', assignee: '' },
-  userFilters: { search: '', role: '', dc: '' },
+  userFilters: { search: '', role: '', dc: '', status: '', page: 1, pageSize: 8 },
   view: 'dashboard',
   pollTimer: null,
   modalTechs: [],
@@ -127,6 +127,10 @@ function toLocalInput(date) {
 function initials(name) {
   return String(name || '?').trim().split(/\s+/).map((p) => p[0]).slice(0, 2).join('').toUpperCase();
 }
+
+const isOnShift = (value) => value === 'ON_SHIFT' || value === 'online';
+const availClass = (value) => (isOnShift(value) ? 'online' : 'offline');
+const availLabel = (value) => (isOnShift(value) ? 'ON SHIFT' : 'OFF SHIFT');
 
 function debounce(fn, ms = 250) {
   let timer = null;
@@ -388,8 +392,8 @@ function renderTopbar() {
   const avail = $('#btnAvailability');
   if (u.role === 'technician') {
     avail.classList.remove('hidden');
-    avail.innerHTML = `Availability · <strong>${esc(u.availability.toUpperCase())}</strong>`;
-    avail.classList.toggle('avail-online', u.availability === 'online');
+    avail.innerHTML = `Shift · <strong>${esc(availLabel(u.availability))}</strong>`;
+    avail.classList.toggle('avail-online', isOnShift(u.availability));
   } else {
     avail.classList.add('hidden');
   }
@@ -611,8 +615,8 @@ async function renderDashboard() {
           <div class="dash-card-head"><h2>My availability</h2></div>
           <div class="dash-card-body">
             <div class="aiva-status-line">
-              <span class="status-dot ${data.availability}">${esc(data.availability.toUpperCase())}</span>
-              <span class="small-note">Set yourself ONLINE when you can take new assignments.</span>
+              <span class="status-dot ${availClass(data.availability)}">${esc(availLabel(data.availability))}</span>
+              <span class="small-note">Go ON SHIFT when you can take new assignments.</span>
             </div>
           </div>
         </section>
@@ -825,7 +829,7 @@ function renderDetail() {
         const assigned = new Set(assignees.map((a) => a.id));
         sel.innerHTML = '<option value="">Add technician…</option>' +
           techs.filter((tech) => !assigned.has(tech.id))
-            .map((tech) => `<option value="${esc(tech.id)}">${esc(tech.name)} · ${tech.availability.toUpperCase()} · ${tech.activeTickets} active</option>`).join('');
+            .map((tech) => `<option value="${esc(tech.id)}">${esc(tech.name)} · ${esc(availLabel(tech.availability))} · ${tech.activeTickets} active</option>`).join('');
       }).catch(() => { /* engineers without access see nothing */ });
   }
 }
@@ -970,14 +974,14 @@ async function openAssignModal() {
     S.modalTechs = techs;
     $('#assignTechList').innerHTML = techs.length
       ? techs.map((tech) => {
-        const offline = tech.availability !== 'online';
+        const offline = !isOnShift(tech.availability);
         return `
           <label class="assign-tech ${offline ? 'offline' : ''}">
             <input type="checkbox" class="assign-tech-check" value="${esc(tech.id)}" ${offline ? 'disabled' : ''} />
             <span class="user-avatar" aria-hidden="true">${esc(initials(tech.name))}</span>
             <span class="at-main">
               <span class="at-name">${esc(tech.name)}</span>
-              <span class="at-meta">${esc(tech.email)} · <span class="status-dot ${tech.availability}">${esc(tech.availability.toUpperCase())}</span></span>
+              <span class="at-meta">${esc(tech.email)} · <span class="status-dot ${availClass(tech.availability)}">${esc(availLabel(tech.availability))}</span></span>
             </span>
             <span class="at-load">${tech.activeTickets} active ticket(s)</span>
           </label>`;
@@ -1031,30 +1035,44 @@ function renderUsersTable() {
   const rows = S.users.filter((u) => {
     if (f.role && u.role !== f.role) return false;
     if (f.dc && !u.dataCentreIds.includes(f.dc)) return false;
+    if (f.status && u.accountStatus !== f.status) return false;
     if (f.search) {
       const q = f.search.toLowerCase();
-      if (!`${u.name} ${u.email}`.toLowerCase().includes(q)) return false;
+      if (!`${u.name} ${u.email} ${u.username}`.toLowerCase().includes(q)) return false;
     }
     return true;
   });
 
+  const pageSize = f.pageSize || 8;
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  f.page = Math.min(Math.max(1, f.page), pages);
+  const pageRows = rows.slice((f.page - 1) * pageSize, f.page * pageSize);
+
   $('#userCount').textContent = `${rows.length} user${rows.length === 1 ? '' : 's'}`;
-  $('#userRows').innerHTML = rows.map((u) => {
+  $('#userRows').innerHTML = pageRows.map((u) => {
     const dcs = u.dataCentreIds.map((id) => S.dcs.find((d) => d.id === id)?.name || id);
+    const shiftCell = u.role === 'technician'
+      ? `<span class="status-dot ${availClass(u.availability)}">${esc(availLabel(u.availability))}</span>
+         ${u.lastShiftStartedAt ? `<div class="small-note">started ${esc(timeAgo(u.lastShiftStartedAt))}</div>` : ''}`
+      : '<span class="small-note">n/a</span>';
+
     return `
       <tr data-user-id="${esc(u.id)}">
         <td>
           <div style="display:flex;align-items:center;gap:9px">
             <span class="user-avatar" aria-hidden="true">${esc(initials(u.name))}</span>
-            <strong>${esc(u.name)}</strong>
+            <div>
+              <strong>${esc(u.name)}</strong>
+              <div class="small-note">@${esc(u.username || '–')}</div>
+            </div>
           </div>
         </td>
         <td class="mono" style="font-size:11.5px">${esc(u.email)}</td>
         <td>${roleChip(u.role)}</td>
         <td>${dcs.length ? dcs.map((d) => `<span class="chip">${esc(d)}</span>`).join('') : '<span class="small-note">–</span>'}</td>
-        <td>${u.role === 'technician' ? `<span class="status-dot ${u.availability}">${esc(u.availability.toUpperCase())}</span>` : '<span class="small-note">n/a</span>'}</td>
+        <td>${shiftCell}</td>
         <td>
-          ${u.active ? '<span class="chip chip-role-technician">Active</span>' : '<span class="chip chip-inactive">Inactive</span>'}
+          <span class="chip ${u.accountStatus === 'Active' ? 'chip-role-technician' : 'chip-inactive'}">${esc(u.accountStatus)}</span>
           ${u.mustSetup ? '<span class="chip">Setup pending</span>' : ''}
         </td>
         <td class="small-note">${esc(u.lastLoginAt ? timeAgo(u.lastLoginAt) : 'never')}</td>
@@ -1068,6 +1086,18 @@ function renderUsersTable() {
         </td>
       </tr>`;
   }).join('') || '<tr><td colspan="8" class="muted" style="padding:20px">No users match.</td></tr>';
+
+  $('#userPager').innerHTML = pages > 1 ? `
+    <button class="btn small ghost" data-page="${f.page - 1}" ${f.page <= 1 ? 'disabled' : ''} type="button">Prev</button>
+    <span class="small-note">Page ${f.page} of ${pages}</span>
+    <button class="btn small ghost" data-page="${f.page + 1}" ${f.page >= pages ? 'disabled' : ''} type="button">Next</button>
+  ` : '';
+}
+
+function syncUserRoleFields() {
+  const isTech = $('#uRole').value === 'technician';
+  $('#uDcField').classList.toggle('hidden', !isTech);
+  if (!isTech) $('#uDc').value = '';
 }
 
 function openUserModal(user) {
@@ -1075,33 +1105,48 @@ function openUserModal(user) {
   $('#uId').value = user ? user.id : '';
   $('#userModalTitle').textContent = user ? `Edit ${user.name}` : 'Add user';
   $('#uName').value = user ? user.name : '';
+  $('#uUsername').value = user ? user.username : '';
   $('#uEmail').value = user ? user.email : '';
   $('#uRole').value = user ? user.role : 'technician';
-  $('#uAvailability').value = user ? user.availability : 'offline';
+  $('#uAccountStatus').value = user ? user.accountStatus : 'Active';
+  $('#uPassword').value = '';
+  $('#uConfirm').value = '';
+  $('#uAvailability').value = user ? (user.availability || 'OFF_SHIFT') : 'OFF_SHIFT';
   $$('#uRole .admin-only-option').forEach((opt) => { opt.disabled = !S.permissions.isSuperAdmin; });
 
-  const selected = new Set(user ? user.dataCentreIds : []);
-  $('#uDcList').innerHTML = S.dcs.map((dc) => `
-    <label class="check-pill ${selected.has(dc.id) ? 'checked' : ''}">
-      <input type="checkbox" class="u-dc-check" value="${esc(dc.id)}" ${selected.has(dc.id) ? 'checked' : ''} />
-      ${esc(dc.name)}
-    </label>`).join('') || '<span class="small-note">No data centres exist yet.</span>';
+  $('#uDc').innerHTML = S.dcs.map((dc) => `<option value="${esc(dc.id)}">${esc(dc.name)}</option>`).join('')
+    || '<option value="">No data centres</option>';
+  if (user && user.dataCentreIds.length) $('#uDc').value = user.dataCentreIds[0];
 
-  $('#uSubmit').textContent = user ? 'Save changes' : 'Create user & setup link';
+  syncUserRoleFields();
+  $('#uSubmit').textContent = user ? 'Save changes' : 'Create user';
   openModal('modalUser');
 }
 
 async function submitUserForm(e) {
   e.preventDefault();
   const id = $('#uId').value;
+  const role = $('#uRole').value;
+  const password = $('#uPassword').value;
+  const confirm = $('#uConfirm').value;
+
+  if (password !== confirm) return toast('Passwords do not match');
+  if (password && password.length < 10) return toast('Password must be at least 10 characters');
+  if (role === 'technician' && !$('#uDc').value) return toast('Select a data centre for the technician');
+
   const payload = {
     name: $('#uName').value.trim(),
+    username: $('#uUsername').value.trim(),
     email: $('#uEmail').value.trim(),
-    role: $('#uRole').value,
-    availability: $('#uAvailability').value,
-    dataCentreIds: $$('.u-dc-check:checked').map((c) => c.value),
+    role,
+    accountStatus: $('#uAccountStatus').value,
+    dataCentreIds: role === 'technician' ? [$('#uDc').value] : [],
   };
-  if (!payload.name || !payload.email) return toast('Name and email are required');
+  if (password) payload.password = password;
+  if (!payload.name || !payload.username || !payload.email) {
+    return toast('Full name, username and email are required');
+  }
+
   try {
     if (id) {
       const updated = await api('PATCH', `/api/users/${id}`, payload);
@@ -1114,7 +1159,8 @@ async function submitUserForm(e) {
       S.users.push(result.user);
       closeModal('modalUser');
       renderUsersTable();
-      showTokenModal(result.user, result.setupLink);
+      if (result.setupLink) showTokenModal(result.user, result.setupLink);
+      else toast(`${result.user.name} created`);
     }
   } catch (ex) {
     toast(ex.message);
@@ -1478,7 +1524,7 @@ async function refreshFormAssignees() {
   if (!dcId) return;
   try {
     const techs = await api('GET', `/api/users/technicians?dataCentreId=${encodeURIComponent(dcId)}`);
-    sel.innerHTML += techs.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} · ${t.availability.toUpperCase()} · ${t.activeTickets} active</option>`).join('');
+    sel.innerHTML += techs.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} · ${esc(availLabel(t.availability))} · ${t.activeTickets} active</option>`).join('');
   } catch (_) { /* no access - engineer can't create outside his DCs anyway */ }
 }
 
@@ -1636,12 +1682,12 @@ function initEvents() {
   $('#btnLogout').addEventListener('click', logout);
   $('#btnNotifications').addEventListener('click', () => navigate('notifications'));
   $('#btnAvailability').addEventListener('click', async () => {
-    const next = S.user.availability === 'online' ? 'offline' : 'online';
+    const next = isOnShift(S.user.availability) ? 'OFF_SHIFT' : 'ON_SHIFT';
     try {
-      await api('POST', '/api/users/me/availability', { availability: next });
+      await api('POST', '/api/users/me/shift', { shift: next });
       S.user.availability = next;
       renderTopbar();
-      toast(`Availability set to ${next.toUpperCase()}`);
+      toast(`Shift set to ${next.replace('_', ' ')}`);
       if (S.view === 'dashboard') renderDashboard();
     } catch (ex) { toast(ex.message); }
   });
@@ -1742,13 +1788,17 @@ function initEvents() {
     const row = e.target.closest('tr[data-user-id]');
     userRowAction(row.dataset.userId, btn.dataset.userAction);
   });
-  $('#userSearch').addEventListener('input', debounce((e) => { S.userFilters.search = e.target.value; renderUsersTable(); }));
-  $('#userRoleFilter').addEventListener('change', (e) => { S.userFilters.role = e.target.value; renderUsersTable(); });
-  $('#userDcFilter').addEventListener('change', (e) => { S.userFilters.dc = e.target.value; renderUsersTable(); });
-  $('#uDcList').addEventListener('change', (e) => {
-    const label = e.target.closest('.check-pill');
-    if (label) label.classList.toggle('checked', e.target.checked);
+  $('#userSearch').addEventListener('input', debounce((e) => { S.userFilters.search = e.target.value; S.userFilters.page = 1; renderUsersTable(); }));
+  $('#userRoleFilter').addEventListener('change', (e) => { S.userFilters.role = e.target.value; S.userFilters.page = 1; renderUsersTable(); });
+  $('#userDcFilter').addEventListener('change', (e) => { S.userFilters.dc = e.target.value; S.userFilters.page = 1; renderUsersTable(); });
+  $('#userStatusFilter').addEventListener('change', (e) => { S.userFilters.status = e.target.value; S.userFilters.page = 1; renderUsersTable(); });
+  $('#userPager').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-page]');
+    if (!btn || btn.disabled) return;
+    S.userFilters.page = Number(btn.dataset.page);
+    renderUsersTable();
   });
+  $('#uRole').addEventListener('change', syncUserRoleFields);
 
   // Data centres
   $('#btnAddDc').addEventListener('click', () => openDcModal(null));

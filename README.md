@@ -61,18 +61,34 @@ reset link, or remove the data volume to re-seed a fresh install (this deletes d
 | --- | --- |
 | **Super Administrator** | Everything, across every data centre. Can create other administrators. |
 | **Administrator** | Full system management: users, data centres, tickets, SLA, AIVA settings, audit log. |
-| **NOC Engineer** | Works only in assigned data centres: alarm console, creates tickets from alarms, assigns technicians, manages tickets. |
-| **Technician** | Sees only their assigned tickets: acknowledges, updates progress, adds notes, records resolution, sets their own ONLINE/OFFLINE availability. |
+| **NOC Engineer** | Works across every data centre: alarm console, creates tickets from alarms, assigns ON SHIFT technicians, manages tickets. |
+| **Technician** | Scoped to one data centre and their assigned tickets: acknowledges, updates progress, adds notes, records resolution, and toggles their own ON SHIFT / OFF SHIFT status. |
 
 All restrictions are enforced by the backend API, not just hidden in the UI.
 Administrators manage NOC users under **NOC users**: create users, assign roles and
 data centres, activate/deactivate, and issue one-time access reset links.
 
+### User-management API
+
+```
+GET    /api/users?search=&role=&dataCentreId=&accountStatus=&page=&pageSize=
+POST   /api/users                       create (name, username, email, role, dataCentreIds, password?)
+PATCH  /api/users/:id                    edit role, data centre, account status, password
+POST   /api/users/:id/reset-access       one-time setup link
+DELETE /api/users/:id                    remove or deactivate
+POST   /api/users/me/shift               { shift: "ON_SHIFT" | "OFF_SHIFT" }
+```
+
+Usernames and emails are unique. Account status (Active / Inactive / Disabled) is
+separate from shift availability; new technicians start OFF SHIFT and only
+Active + ON SHIFT technicians can be assigned tickets. Schema migration:
+`backend/migrations/002_user_management.up.sql`, rollback in `.down.sql`.
+
 ## Data centres
 
 Each data centre has a name, unique code, location, description, status and an
-optional **AIVA site ID**. Technicians are assigned to one or more data centres, and
-alarms, tickets and staff are always scoped per data centre.
+optional **AIVA site ID**. Technicians are assigned to exactly one data centre;
+NOC Engineers cover all sites. Alarms, tickets and staff are scoped per data centre.
 
 ## AIVA integration
 
