@@ -833,7 +833,6 @@ function renderTicketView() {
 
 function renderTicketDetails(t) {
   const sla = slaInfo(t);
-  const canModify = S.permissions.canModifyTickets;
   const assignees = t.assignees || [];
   $('#tvDetails').innerHTML = `
     <dl class="td-grid">
@@ -845,18 +844,10 @@ function renderTicketDetails(t) {
       <div><dt>Created</dt><dd>${esc(fmtDateTime(t.createdAt))}</dd></div>
       <div><dt>Data centre</dt><dd>${esc(t.dataCentreName || '–')}${t.location ? ` · ${esc(t.location)}` : ''}</dd></div>
       <div><dt>SLA</dt><dd class="${sla.cls}">${esc(sla.text)} <small>${esc(sla.label)}</small></dd></div>
-      <div><dt>System</dt><dd>${esc(t.system)} · ${esc(t.category)}</dd></div>
-      <div><dt>Source</dt><dd>${esc(t.source)} · ${esc(t.team)}</dd></div>
       ${t.impact ? `<div class="wide"><dt>Impacted services</dt><dd>${esc(t.impact)}</dd></div>` : ''}
     </dl>
-    <div class="td-desc">${esc(t.description)}</div>
-    ${canModify ? `
-      <div class="td-resolution">
-        <h3>Resolution details</h3>
-        <textarea id="resolutionNotes" rows="3" placeholder="Root cause, fix applied, verification…">${esc(t.resolutionNotes || '')}</textarea>
-        <button class="btn small" data-action="save-resolution" type="button">Save resolution details</button>
-      </div>`
-      : t.resolutionNotes ? `<div class="td-resolution"><h3>Resolution details</h3><div class="desc-block">${esc(t.resolutionNotes)}</div></div>` : ''}
+    <h3 class="fault-title">Fault details</h3>
+    <div class="td-desc fault-details">${esc(t.description)}</div>
   `;
 }
 
@@ -960,8 +951,6 @@ function renderTicketSide(t) {
           </li>`).join('') || '<li class="muted">No activity yet.</li>'}
       </ul>
     </div>
-
-    ${canModify ? `<div class="side-group"><button class="btn ghost" data-action="notify" type="button">Notify team</button></div>` : ''}
   `;
 
   if (canAssign && $('#addAssigneeSelect')) {
