@@ -1588,3 +1588,6 @@ button { cursor: pointer; }
 }
 .field input[type="email"]::placeholder,
 .field input[type="password"]::placeholder { color: var(--faint); }
+
+.pw-toggle { display: inline-flex; align-items: center; justify-content: center; padding: 6px 8px; }
+.pw-toggle svg { display: block; }

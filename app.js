@@ -327,14 +327,16 @@ async function boot() {
     showLogin();
   });
 
-  // Show / hide the password while typing it.
+  // Show / hide the password while typing it (eye toggle).
   $('#toggleLoginPw').addEventListener('click', () => {
     const input = $('#loginPassword');
     const show = input.type === 'password';
     input.type = show ? 'text' : 'password';
     const btn = $('#toggleLoginPw');
-    btn.textContent = show ? 'Hide' : 'Show';
     btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    btn.title = show ? 'Hide password' : 'Show password';
+    $('#pwEyeOpen').classList.toggle('hidden', show);
+    $('#pwEyeOff').classList.toggle('hidden', !show);
     input.focus();
   });
 
