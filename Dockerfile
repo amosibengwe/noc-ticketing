@@ -10,7 +10,7 @@ RUN cd backend && npm install --omit=dev --no-audit --no-fund
 
 # Backend code + the GUI it serves
 COPY backend ./backend
-COPY index.html styles.css app.js favicon.svg globotech-logo.png ./
+COPY index.html styles.css app.js ./
 
 ENV NODE_ENV=production \
     PORT=8080 \

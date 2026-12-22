@@ -133,25 +133,25 @@ async function main() {
 
     console.log('\n[3] User management (NOC Engineer + Technicians)');
     const engCreate = await api('POST', '/api/users', {
-      name: 'Eve Engineer', username: 'eve.engineer', email: 'eve@test.local', role: 'noc_engineer',
+      name: 'Eve Engineer', username: 'eve.engineer', email: 'eve@test.local', role: 'noc_operator',
     }, amos);
     check('Amos creates a NOC Engineer without a data centre',
       engCreate.status === 201 && Boolean(engCreate.json.setupToken) && engCreate.json.user.dataCentreIds.length === 0);
     await api('POST', '/api/auth/setup', { token: engCreate.json.setupToken, password: 'Engineer123!' });
     const engLogin = await api('POST', '/api/auth/login', { email: 'eve@test.local', password: 'Engineer123!' });
-    check('NOC Engineer can log in', engLogin.status === 200 && engLogin.json.user.role === 'noc_engineer');
+    check('NOC Engineer can log in', engLogin.status === 200 && engLogin.json.user.role === 'noc_operator');
     const eng = engLogin.cookie;
 
     check('duplicate username is rejected',
-      (await api('POST', '/api/users', { name: 'Other', username: 'eve.engineer', email: 'other@test.local', role: 'noc_engineer' }, amos)).status === 409);
+      (await api('POST', '/api/users', { name: 'Other', username: 'eve.engineer', email: 'other@test.local', role: 'noc_operator' }, amos)).status === 409);
 
     const tech1Create = await api('POST', '/api/users', {
       name: 'Tom Technician', username: 'tom.tech', email: 'tom@test.local', role: 'technician',
-      dataCentreIds: [alphaId], availability: 'ON_SHIFT',
+      dataCentreIds: [alphaId], availability: 'ONSITE',
     }, amos);
     check('Amos creates Technician 1 (Alpha)', tech1Create.status === 201);
     check('new technician starts OFF SHIFT even when ON SHIFT is requested',
-      tech1Create.json.user.availability === 'OFF_SHIFT');
+      tech1Create.json.user.availability === 'OFFSITE');
     await api('POST', '/api/auth/setup', { token: tech1Create.json.setupToken, password: 'TechPass123!' });
     const tech1Login = await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechPass123!' });
     check('Technician 1 can log in', tech1Login.status === 200);
@@ -175,12 +175,12 @@ async function main() {
     const toTech = await api('PATCH', `/api/users/${engCreate.json.user.id}`, { role: 'technician', dataCentreIds: [alphaId] }, amos);
     check('NOC Engineer to Technician with a data centre succeeds',
       toTech.status === 200 && toTech.json.dataCentreIds[0] === alphaId);
-    const backToEng = await api('PATCH', `/api/users/${engCreate.json.user.id}`, { role: 'noc_engineer' }, amos);
+    const backToEng = await api('PATCH', `/api/users/${engCreate.json.user.id}`, { role: 'noc_operator' }, amos);
     check('Technician to NOC Engineer clears the data centre',
       backToEng.status === 200 && backToEng.json.dataCentreIds.length === 0);
 
     const pwUser = await api('POST', '/api/users', {
-      name: 'Pat Password', username: 'pat.pw', email: 'pat@test.local', role: 'noc_engineer', password: 'PatPass123!',
+      name: 'Pat Password', username: 'pat.pw', email: 'pat@test.local', role: 'noc_operator', password: 'PatPass123!',
     }, amos);
     check('admin can set an initial password (no setup link)',
       pwUser.status === 201 && !pwUser.json.setupToken && !pwUser.json.user.passwordHash);
@@ -213,21 +213,21 @@ async function main() {
       (await api('GET', `/api/users/technicians?dataCentreId=${betaId}`, undefined, eng)).status === 200);
 
     console.log('\n[6] Technician shift');
-    const shiftOn = await api('POST', '/api/users/me/shift', { shift: 'ON_SHIFT' }, tech1);
+    const shiftOn = await api('POST', '/api/users/me/shift', { shift: 'ONSITE' }, tech1);
     check('technician goes ON SHIFT from their own account',
-      shiftOn.status === 200 && shiftOn.json.availability === 'ON_SHIFT');
+      shiftOn.status === 200 && shiftOn.json.availability === 'ONSITE');
     const techList = await api('GET', `/api/users/technicians?dataCentreId=${alphaId}`, undefined, eng);
     check('NOC Engineer sees the technician Active / ON SHIFT',
       techList.status === 200 && techList.json.length === 1
       && techList.json[0].name === 'Tom Technician'
-      && techList.json[0].availability === 'ON_SHIFT'
+      && techList.json[0].availability === 'ONSITE'
       && techList.json[0].accountStatus === 'Active'
       && techList.json[0].eligible === true
       && typeof techList.json[0].activeTickets === 'number');
     check('a technician cannot toggle someone else\'s shift',
-      (await api('PATCH', `/api/users/${tech1Id}`, { availability: 'ON_SHIFT' }, tech1)).status === 403);
+      (await api('PATCH', `/api/users/${tech1Id}`, { availability: 'ONSITE' }, tech1)).status === 403);
     check('admins cannot set shift availability for a user',
-      (await api('PATCH', `/api/users/${tech1Id}`, { availability: 'ON_SHIFT' }, amos)).status === 400);
+      (await api('PATCH', `/api/users/${tech1Id}`, { availability: 'ONSITE' }, amos)).status === 400);
 
     console.log('\n[7] Ticket creation and access');
     const ticket1 = await api('POST', '/api/tickets', {
@@ -329,7 +329,7 @@ async function main() {
       (await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' })).status === 200);
 
     console.log('\n[12] Dashboards & audit');
-    for (const [who, cookie, role] of [['admin', amos, 'super_admin'], ['engineer', eng, 'noc_engineer'], ['technician', tech2, 'technician']]) {
+    for (const [who, cookie, role] of [['admin', amos, 'super_admin'], ['engineer', eng, 'noc_operator'], ['technician', tech2, 'technician']]) {
       const dash = await api('GET', '/api/dashboard', undefined, cookie);
       check(`${who} dashboard responds with role ${role}`, dash.status === 200 && dash.json.role === role);
     }
@@ -388,7 +388,7 @@ async function main() {
     const disable = await api('PATCH', `/api/users/${tech2Id}`, { accountStatus: 'Disabled' }, amos);
     check('admin disables an account',
       disable.status === 200 && disable.json.accountStatus === 'Disabled'
-      && disable.json.active === false && disable.json.availability === 'OFF_SHIFT');
+      && disable.json.active === false && disable.json.availability === 'OFFSITE');
     check('disabled user session is revoked',
       (await api('GET', '/api/tickets', undefined, tech2)).status === 401);
     check('disabled user cannot log in',
@@ -402,6 +402,55 @@ async function main() {
       (await api('POST', '/api/auth/login', { email: 'tina@test.local', password: 'ResetPass123!' })).status === 200);
     check('old password stopped working',
       (await api('POST', '/api/auth/login', { email: 'tina@test.local', password: 'TechPass456!' })).status === 401);
+
+    console.log('\n[17] Roles: Management, Customer, Client');
+    const mgmtCreate = await api('POST', '/api/users', { name: 'Mona Management', username: 'mona.mgmt', email: 'mona@test.local', role: 'management', password: 'MgmtPass123!' }, amos);
+    check('admin creates a Management user', mgmtCreate.status === 201 && mgmtCreate.json.user.role === 'management');
+    const mgmtLogin = await api('POST', '/api/auth/login', { email: 'mona@test.local', password: 'MgmtPass123!' });
+    const mgmt = mgmtLogin.cookie;
+    const mgmtTickets = await api('GET', '/api/tickets', undefined, mgmt);
+    check('management can view tickets', mgmtTickets.status === 200 && mgmtTickets.json.length >= 2);
+    const viewTicket = mgmtTickets.json[0];
+    check('management can comment on a ticket',
+      (await api('POST', `/api/tickets/${viewTicket.id}/notes`, { text: 'Noted by management' }, mgmt)).status === 200);
+    check('management cannot edit a ticket', (await api('PATCH', `/api/tickets/${viewTicket.id}`, { status: 'Closed' }, mgmt)).status === 403);
+    check('management cannot assign a ticket', (await api('PATCH', `/api/tickets/${viewTicket.id}`, { assigneeIds: [] }, mgmt)).status === 403);
+    check('management cannot create a ticket', (await api('POST', '/api/tickets', { title: 'x', system: 'y', dataCentreId: alphaId }, mgmt)).status === 403);
+    check('management cannot create from alarms', (await api('POST', '/api/tickets/from-alarms', { dataCentreId: alphaId, alarmIds: ['x'] }, mgmt)).status === 403);
+    check('management cannot notify', (await api('POST', `/api/tickets/${viewTicket.id}/notify`, { channels: ['Email'], message: 'x' }, mgmt)).status === 403);
+    check('management cannot access user admin', (await api('GET', '/api/users', undefined, mgmt)).status === 403);
+    check('management cannot access the audit log', (await api('GET', '/api/audit', undefined, mgmt)).status === 403);
+    check('management cannot access the alarm console', (await api('GET', '/api/alarms', undefined, mgmt)).status === 403);
+
+    const custCreate = await api('POST', '/api/users', { name: 'Cara Customer', username: 'cara.cust', email: 'cara@test.local', role: 'customer', password: 'CustPass123!' }, amos);
+    check('admin creates a Customer user', custCreate.status === 201 && custCreate.json.user.role === 'customer');
+    const custLogin = await api('POST', '/api/auth/login', { email: 'cara@test.local', password: 'CustPass123!' });
+    const cust = custLogin.cookie;
+    check('customer sees no tickets', (await api('GET', '/api/tickets', undefined, cust)).json.length === 0);
+    check('customer cannot open a ticket directly', (await api('GET', `/api/tickets/${viewTicket.id}`, undefined, cust)).status === 403);
+    check('customer cannot comment', (await api('POST', `/api/tickets/${viewTicket.id}/notes`, { text: 'hi' }, cust)).status === 403);
+    check('customer cannot access the alarm console', (await api('GET', '/api/alarms', undefined, cust)).status === 403);
+    check('customer cannot access admin sections', (await api('GET', '/api/users', undefined, cust)).status === 403);
+
+    const clientCreate = await api('POST', '/api/users', { name: 'Clive Client', username: 'clive.client', email: 'clive@test.local', role: 'client', password: 'ClientPass123!' }, amos);
+    check('admin creates a Client user', clientCreate.status === 201 && clientCreate.json.user.role === 'client');
+    const clientLogin = await api('POST', '/api/auth/login', { email: 'clive@test.local', password: 'ClientPass123!' });
+    check('client sees no tickets', (await api('GET', '/api/tickets', undefined, clientLogin.cookie)).json.length === 0);
+
+    console.log('\n[18] Technician restrictions and Onsite persistence');
+    // The earlier access reset revoked the old session - use a fresh login.
+    const techFresh = (await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' })).cookie;
+    check('technician cannot create a ticket',
+      (await api('POST', '/api/tickets', { title: 'x', system: 'y', dataCentreId: alphaId }, techFresh)).status === 403);
+    check('technician cannot create tickets from alarms',
+      (await api('POST', '/api/tickets/from-alarms', { dataCentreId: alphaId, alarmIds: ['x'] }, techFresh)).status === 403);
+    const onsite = await api('POST', '/api/users/me/shift', { shift: 'ONSITE' }, techFresh);
+    check('technician sets Onsite', onsite.status === 200 && onsite.json.availability === 'ONSITE');
+    await api('POST', '/api/auth/logout', {}, techFresh);
+    const techRelogin = await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' });
+    check('Onsite status persists after logout/login', techRelogin.json.user.availability === 'ONSITE');
+    const offsite = await api('POST', '/api/users/me/shift', { shift: 'OFFSITE' }, techRelogin.cookie);
+    check('technician can switch to Offsite', offsite.status === 200 && offsite.json.availability === 'OFFSITE');
   } finally {
     child.kill();
   }

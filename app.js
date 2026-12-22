@@ -16,8 +16,11 @@ const STATUS_RANK = { New: 0, Acknowledged: 1, 'In Progress': 2, Resolved: 3, Cl
 const ROLE_LABELS = {
   super_admin: 'Super Administrator',
   admin: 'Administrator',
-  noc_engineer: 'NOC Engineer',
+  noc_operator: 'NOC Operator',
   technician: 'Technician',
+  management: 'Management',
+  customer: 'Customer',
+  client: 'Client',
 };
 
 const TEAMS = {
@@ -128,9 +131,9 @@ function initials(name) {
   return String(name || '?').trim().split(/\s+/).map((p) => p[0]).slice(0, 2).join('').toUpperCase();
 }
 
-const isOnShift = (value) => value === 'ON_SHIFT' || value === 'online';
-const availClass = (value) => (isOnShift(value) ? 'online' : 'offline');
-const availLabel = (value) => (isOnShift(value) ? 'ON SHIFT' : 'OFF SHIFT');
+const isOnsite = (value) => ['onsite', 'ONSITE', 'ON_SHIFT', 'online'].includes(value);
+const availClass = (value) => (isOnsite(value) ? 'onsite' : 'offsite');
+const availLabel = (value) => (isOnsite(value) ? 'ONSITE' : 'OFFSITE');
 
 function debounce(fn, ms = 250) {
   let timer = null;
@@ -324,6 +327,13 @@ async function boot() {
     showLogin();
   });
 
+  // "Sign in as Admin" opens the admin login. It never bypasses authentication:
+  // the same form still requires valid administrator credentials.
+  $('#btnAdminLogin').addEventListener('click', () => {
+    $('#adminHint').classList.remove('hidden');
+    $('#loginEmail').focus();
+  });
+
   $('#setupForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const err = $('#setupError');
@@ -368,6 +378,10 @@ async function enterApp(me) {
   renderTopbar();
   renderNav();
 
+  // Role-based actions: creation buttons exist only for roles that may use them.
+  $('#btnNewTicket').classList.toggle('hidden', !S.permissions.canCreateTickets);
+  $('#btnImport').classList.toggle('hidden', !S.permissions.isAdmin);
+
   await Promise.all([loadSettings(), loadUsersIfAllowed()]);
   await navigate('dashboard');
   startPolling();
@@ -392,8 +406,10 @@ function renderTopbar() {
   const avail = $('#btnAvailability');
   if (u.role === 'technician') {
     avail.classList.remove('hidden');
-    avail.innerHTML = `Shift · <strong>${esc(availLabel(u.availability))}</strong>`;
-    avail.classList.toggle('avail-online', isOnShift(u.availability));
+    avail.innerHTML = `Status · <strong>${esc(availLabel(u.availability))}</strong>`;
+    avail.classList.toggle('avail-onsite', isOnsite(u.availability));
+    avail.classList.toggle('avail-offsite', !isOnsite(u.availability));
+    avail.title = 'Set yourself Onsite or Offsite';
   } else {
     avail.classList.add('hidden');
   }
@@ -405,12 +421,13 @@ function renderTopbar() {
 
 const NAV_ITEMS = () => {
   const isAdmin = S.permissions.isAdmin;
-  const isEngineer = S.permissions.isEngineer;
+  const isOperator = S.permissions.isOperator || isAdmin;
+  const noTicketAccess = S.permissions.hasNoTicketAccess;
   const items = [
     { section: 'Operations' },
     { view: 'dashboard', label: 'Dashboard', icon: '▦' },
-    { view: 'tickets', label: 'Tickets', icon: '▤' },
-    ...(isEngineer ? [{ view: 'alarms', label: 'Alarm console', icon: '⚡' }] : []),
+    ...(noTicketAccess ? [] : [{ view: 'tickets', label: 'Tickets', icon: '▤' }]),
+    ...(isOperator ? [{ view: 'alarms', label: 'Alarm console', icon: '⚡' }] : []),
     ...(isAdmin ? [
       { section: 'Administration' },
       { view: 'users', label: 'NOC users', icon: '☰' },
@@ -496,6 +513,22 @@ async function refreshDcs() {
    Dashboard
    ============================================================ */
 
+function ticketsByDcCard(rows) {
+  return `
+    <section class="dash-card wide-3">
+      <div class="dash-card-head"><h2>Tickets by data centre</h2><span class="muted">${rows.length} sites</span></div>
+      <div class="dash-card-body">
+        <table class="mini-table">
+          <thead><tr><th>Data centre</th><th class="num">Open</th><th class="num">Total</th><th class="num">Alarms</th></tr></thead>
+          <tbody>${rows.map((dc) => `
+            <tr><td>${esc(dc.name)} <span class="small-note">${esc(dc.code)}</span></td>
+            <td class="num">${dc.open}</td><td class="num">${dc.total}</td><td class="num">${dc.alarms}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
 async function renderDashboard() {
   const data = await api('GET', '/api/dashboard');
   S.dashboard = data;
@@ -505,9 +538,13 @@ async function renderDashboard() {
   $('#dashTitle').textContent = `Welcome, ${S.user.name.split(' ')[0]}`;
   $('#dashSub').textContent = isAdmin
     ? 'System-wide overview across all data centres.'
-    : isTech
-      ? 'Your assigned tickets and availability.'
-      : 'Your data centres, alarms and tickets.';
+    : S.permissions.isManagement
+      ? 'Read-only view of tickets across all data centres.'
+      : S.permissions.hasNoTicketAccess
+        ? 'Your access has not been configured yet.'
+        : isTech
+          ? 'Your assigned tickets and status.'
+          : 'Your data centres, alarms and tickets.';
 
   const stat = (label, icon, value, hint, tone = '') => `
     <article class="stat ${tone}">
@@ -534,18 +571,7 @@ async function renderDashboard() {
     const slaPct = data.sla.compliancePct;
     extras = `
       <div class="dash-grid">
-        <section class="dash-card wide">
-          <div class="dash-card-head"><h2>Tickets by data centre</h2><span class="muted">${data.ticketsByDc.length} sites</span></div>
-          <div class="dash-card-body">
-            <table class="mini-table">
-              <thead><tr><th>Data centre</th><th class="num">Open</th><th class="num">Total</th><th class="num">Alarms</th></tr></thead>
-              <tbody>${data.ticketsByDc.map((dc) => `
-                <tr><td>${esc(dc.name)} <span class="small-note">${esc(dc.code)}</span></td>
-                <td class="num">${dc.open}</td><td class="num">${dc.total}</td><td class="num">${dc.alarms}</td></tr>`).join('')}
-              </tbody>
-            </table>
-          </div>
-        </section>
+        ${ticketsByDcCard(data.ticketsByDc)}
 
         <section class="dash-card">
           <div class="dash-card-head"><h2>SLA performance</h2><span class="muted">${data.sla.resolvedTotal} resolved</span></div>
@@ -566,7 +592,34 @@ async function renderDashboard() {
           <div class="dash-card-body">${activityFeed(data.recentActivity)}</div>
         </section>
       </div>`;
-  } else if (S.permissions.isEngineer) {
+  } else if (S.permissions.isManagement) {
+    const t = data.totals;
+    cards = [
+      stat('Total tickets', '▤', t.tickets, 'Read-only overview'),
+      stat('Open tickets', '▣', t.open, 'Across all data centres'),
+      stat('Critical P1/P2', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok'),
+      stat('Resolved', '✓', t.resolved, 'Resolved or closed', 'ok'),
+      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Live monitoring'),
+    ].join('');
+    extras = `
+      <div class="dash-grid">
+        ${ticketsByDcCard(data.ticketsByDc)}
+        <section class="dash-card wide">
+          <div class="dash-card-head"><h2>Recent activity</h2></div>
+          <div class="dash-card-body">${activityFeed(data.recentActivity)}</div>
+        </section>
+      </div>`;
+  } else if (S.permissions.hasNoTicketAccess) {
+    cards = '';
+    extras = `
+      <section class="dash-card">
+        <div class="dash-card-head"><h2>Access not configured</h2></div>
+        <div class="dash-card-body">
+          <p class="muted">Your ${esc(ROLE_LABELS[S.user.role] || S.user.role)} account has no ticket access yet.
+          An administrator must configure what your role can see.</p>
+        </div>
+      </section>`;
+  } else if (S.permissions.isOperator) {
     const t = data.totals;
     cards = [
       stat('My data centres', '◫', t.dataCentres, 'Authorised sites'),
@@ -574,7 +627,7 @@ async function renderDashboard() {
       stat('Awaiting assignment', '◷', t.unassigned, t.unassigned ? 'Needs a technician' : 'All assigned', t.unassigned ? 'warn' : 'ok'),
       stat('Critical P1/P2', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok'),
       stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Live monitoring'),
-      stat('Technicians available', '◉', t.availableTechnicians, 'Marked ONLINE'),
+      stat('Technicians available', '◉', t.availableTechnicians, 'Marked ONSITE'),
     ].join('');
 
     extras = `
@@ -583,7 +636,7 @@ async function renderDashboard() {
           <div class="dash-card-head"><h2>My data centres</h2></div>
           <div class="dash-card-body">
             <table class="mini-table">
-              <thead><tr><th>Data centre</th><th class="num">Alarms</th><th class="num">Open</th><th class="num">Techs online</th></tr></thead>
+              <thead><tr><th>Data centre</th><th class="num">Alarms</th><th class="num">Open</th><th class="num">Techs onsite</th></tr></thead>
               <tbody>${data.dataCentres.map((dc) => `
                 <tr><td>${esc(dc.name)}</td><td class="num">${dc.alarms}</td>
                 <td class="num">${dc.openTickets}</td><td class="num">${dc.availableTechnicians}/${dc.technicians}</td></tr>`).join('')
@@ -612,11 +665,11 @@ async function renderDashboard() {
     extras = `
       <div class="dash-grid">
         <section class="dash-card">
-          <div class="dash-card-head"><h2>My availability</h2></div>
+          <div class="dash-card-head"><h2>My status</h2></div>
           <div class="dash-card-body">
             <div class="aiva-status-line">
               <span class="status-dot ${availClass(data.availability)}">${esc(availLabel(data.availability))}</span>
-              <span class="small-note">Go ON SHIFT when you can take new assignments.</span>
+              <span class="small-note">Set yourself ONSITE when you are at the data centre and can take new assignments.</span>
             </div>
           </div>
         </section>
@@ -727,12 +780,16 @@ function renderDetail() {
   const pct = sla.pct ?? (sla.total ? Math.min(100, (sla.elapsed / sla.total) * 100) : 0);
   const barClass = sla.overdue ? 'late' : pct > 75 ? 'warn' : '';
 
-  const allowedStatuses = S.permissions.isAdmin || S.permissions.isEngineer
-    ? STATUSES
-    : ['New', 'Acknowledged', 'In Progress', 'Resolved'].filter((s) => {
-      const allowed = { New: ['Acknowledged'], Acknowledged: ['In Progress'], 'In Progress': ['Resolved'] };
-      return s === t.status || (allowed[t.status] || []).includes(s);
-    });
+  const canModify = Boolean(S.permissions.canModifyTickets);
+  const canAssign = Boolean(S.permissions.isAdmin || S.permissions.isOperator);
+  const allowedStatuses = canModify
+    ? canAssign
+      ? STATUSES
+      : ['New', 'Acknowledged', 'In Progress', 'Resolved'].filter((s) => {
+        const allowed = { New: ['Acknowledged'], Acknowledged: ['In Progress'], 'In Progress': ['Resolved'] };
+        return s === t.status || (allowed[t.status] || []).includes(s);
+      })
+    : [];
   const statusOptions = allowedStatuses.map((s) => `<option ${s === t.status ? 'selected' : ''}>${s}</option>`).join('');
   const assignees = t.assignees || [];
   const ageMs = (t.resolvedAt ? new Date(t.resolvedAt) : new Date()) - new Date(t.createdAt);
@@ -759,21 +816,22 @@ function renderDetail() {
     <div class="detail-site">${esc(t.dataCentreName || '')}${t.location ? ` · ${esc(t.location)}` : ''}</div>
     ${t.aivaAlarmId ? `<div class="aiva-ref" title="Linked AIVA alarm">${esc(t.aivaAlarmId)}</div>` : ''}
 
+    ${canModify ? `
     <div class="detail-controls" style="margin-top:12px">
       <div class="row">
         <select data-field="status" aria-label="Change status">${statusOptions}</select>
-        <select data-field="severity" aria-label="Change priority" ${S.permissions.isAdmin || S.permissions.isEngineer ? '' : 'disabled'}>
+        <select data-field="severity" aria-label="Change priority" ${canAssign ? '' : 'disabled'}>
           ${['P1', 'P2', 'P3', 'P4'].map((s) => `<option ${s === t.severity ? 'selected' : ''}>${s}</option>`).join('')}
         </select>
       </div>
       <button class="btn primary" data-action="notify" type="button">Notify team</button>
-    </div>
+    </div>` : ''}
 
     <div class="assignee-chips">
-      ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} <button type="button" data-remove-assignee="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button></span>`).join('')}
+      ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" data-remove-assignee="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button>` : ''}</span>`).join('')}
       ${assignees.length ? '' : '<span class="small-note">No technician assigned.</span>'}
     </div>
-    ${(S.permissions.isAdmin || S.permissions.isEngineer)
+    ${canAssign
       ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>`
       : ''}
 
@@ -804,11 +862,12 @@ function renderDetail() {
 
     <div class="desc-block">${esc(t.description)}</div>
 
+    ${canModify ? `
     <h3>Resolution details</h3>
     <div class="note-box">
       <textarea id="resolutionNotes" placeholder="Root cause, fix applied, verification…">${esc(t.resolutionNotes || '')}</textarea>
       <button class="btn small" data-action="save-resolution" type="button">Save resolution details</button>
-    </div>
+    </div>` : (t.resolutionNotes ? `<h3>Resolution details</h3><div class="desc-block">${esc(t.resolutionNotes)}</div>` : '')}
 
     <h3>Add note</h3>
     <div class="note-box">
@@ -974,7 +1033,7 @@ async function openAssignModal() {
     S.modalTechs = techs;
     $('#assignTechList').innerHTML = techs.length
       ? techs.map((tech) => {
-        const offline = !isOnShift(tech.availability);
+        const offline = !isOnsite(tech.availability);
         return `
           <label class="assign-tech ${offline ? 'offline' : ''}">
             <input type="checkbox" class="assign-tech-check" value="${esc(tech.id)}" ${offline ? 'disabled' : ''} />
@@ -1111,7 +1170,9 @@ function openUserModal(user) {
   $('#uAccountStatus').value = user ? user.accountStatus : 'Active';
   $('#uPassword').value = '';
   $('#uConfirm').value = '';
-  $('#uAvailability').value = user ? (user.availability || 'OFF_SHIFT') : 'OFF_SHIFT';
+  $('#uAvailability').value = user
+    ? (String(user.availability || '').toUpperCase() === 'ONSITE' ? 'onsite' : 'offsite')
+    : 'offsite';
   $$('#uRole .admin-only-option').forEach((opt) => { opt.disabled = !S.permissions.isSuperAdmin; });
 
   $('#uDc').innerHTML = S.dcs.map((dc) => `<option value="${esc(dc.id)}">${esc(dc.name)}</option>`).join('')
@@ -1682,12 +1743,12 @@ function initEvents() {
   $('#btnLogout').addEventListener('click', logout);
   $('#btnNotifications').addEventListener('click', () => navigate('notifications'));
   $('#btnAvailability').addEventListener('click', async () => {
-    const next = isOnShift(S.user.availability) ? 'OFF_SHIFT' : 'ON_SHIFT';
+    const next = isOnsite(S.user.availability) ? 'OFFSITE' : 'ONSITE';
     try {
       await api('POST', '/api/users/me/shift', { shift: next });
       S.user.availability = next;
       renderTopbar();
-      toast(`Shift set to ${next.replace('_', ' ')}`);
+      toast(`Status set to ${next === 'ONSITE' ? 'Onsite' : 'Offsite'}`);
       if (S.view === 'dashboard') renderDashboard();
     } catch (ex) { toast(ex.message); }
   });

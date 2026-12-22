@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NOC Desk · Data Centre Incident &amp; Ticket Management</title>
-  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -12,7 +12,6 @@
   <div id="authView" class="auth-screen hidden">
     <div class="auth-card">
       <div class="auth-brand">
-        <img src="globotech-logo.png" alt="Globotech" class="brand-img large" />
         <div>
           <div class="brand-name">NOC Desk</div>
           <div class="brand-sub">Data Centre Incident &amp; Ticket Management</div>
@@ -30,6 +29,8 @@
         </label>
         <div id="loginError" class="form-error hidden"></div>
         <button class="btn primary auth-submit" id="loginSubmit" type="submit">Sign in</button>
+        <button class="btn ghost auth-admin" id="btnAdminLogin" type="button">Sign in as Admin</button>
+        <div id="adminHint" class="auth-admin-hint hidden">Administrator sign-in - enter your admin email and password above.</div>
         <p class="auth-hint">First time here? Open the setup link your administrator gave you.</p>
       </form>
 
@@ -56,13 +57,10 @@
   <div id="appView" class="app hidden">
     <header class="topbar">
       <div class="brand">
-        <button class="brand-logo-btn" id="brandHome" type="button" title="Back to dashboard">
-          <img src="globotech-logo.png" alt="Globotech" class="brand-img" />
+        <button class="brand-logo-btn brand-text-btn" id="brandHome" type="button" title="Back to dashboard">
+          <span class="brand-name">NOC Desk</span>
+          <span class="brand-sub">Data Centre Incident &amp; Ticket Management</span>
         </button>
-        <div>
-          <div class="brand-name">NOC Desk</div>
-          <div class="brand-sub">Data Centre Incident &amp; Ticket Management</div>
-        </div>
       </div>
       <div class="topbar-actions">
         <button class="on-shift on-shift-btn hidden" id="btnAvailability" type="button" title="Change your availability"></button>
@@ -236,7 +234,10 @@
               <option value="">All roles</option>
               <option value="super_admin">Super Administrators</option>
               <option value="admin">Administrators</option>
-              <option value="noc_engineer">NOC Engineers</option>
+              <option value="management">Management</option>
+              <option value="customer">Customer</option>
+              <option value="client">Client</option>
+              <option value="noc_operator">NOC Operators</option>
               <option value="technician">Technicians</option>
             </select>
             <select id="userDcFilter" aria-label="Filter by data centre">
@@ -593,7 +594,10 @@
           <label class="field">Role
             <select id="uRole">
               <option value="technician">Technician</option>
-              <option value="noc_engineer">NOC Engineer</option>
+              <option value="noc_operator">NOC Operator</option>
+              <option value="management">Management</option>
+              <option value="customer">Customer</option>
+              <option value="client">Client</option>
               <option value="admin" class="admin-only-option">Administrator</option>
               <option value="super_admin" class="admin-only-option">Super Administrator</option>
             </select>
@@ -607,8 +611,8 @@
           </label>
           <label class="field">Availability
             <select id="uAvailability" disabled>
-              <option value="OFF_SHIFT">OFF SHIFT</option>
-              <option value="ON_SHIFT">ON SHIFT</option>
+              <option value="offsite">OFFSITE</option>
+              <option value="onsite">ONSITE</option>
             </select>
           </label>
           <label class="field">Password (optional)

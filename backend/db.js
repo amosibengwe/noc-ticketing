@@ -161,10 +161,10 @@ db.exec(`
     username      TEXT,
     email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT,
-    role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_engineer','technician')),
+    role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_operator','technician','management','customer','client')),
     active        INTEGER NOT NULL DEFAULT 1,
     account_status TEXT NOT NULL DEFAULT 'Active',
-    availability  TEXT NOT NULL DEFAULT 'offline' CHECK (availability IN ('online','offline')),
+    availability  TEXT NOT NULL DEFAULT 'offsite' CHECK (availability IN ('onsite','offsite')),
     must_change_password INTEGER NOT NULL DEFAULT 0,
     last_shift_started_at TEXT,
     last_shift_ended_at   TEXT,
@@ -363,6 +363,60 @@ function migrateUserManagement() {
 
 migrateUserManagement();
 
+// v3.1 - new role set (NOC Operator, Management, Customer, Client) and the
+// technician Onsite/Offsite status. SQLite cannot alter CHECK constraints, so
+// the users table is rebuilt in place, preserving every row and id.
+function migrateRolesAndAvailability() {
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'users'").get()?.sql || '';
+  const needsRebuild = sql.includes("'noc_engineer'") || sql.includes("'online'");
+  if (!needsRebuild) return;
+
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`
+      CREATE TABLE users_new (
+        id            TEXT PRIMARY KEY,
+        name          TEXT NOT NULL,
+        username      TEXT,
+        email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT,
+        role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_operator','technician','management','customer','client')),
+        active        INTEGER NOT NULL DEFAULT 1,
+        account_status TEXT NOT NULL DEFAULT 'Active',
+        availability  TEXT NOT NULL DEFAULT 'offsite' CHECK (availability IN ('onsite','offsite')),
+        must_change_password INTEGER NOT NULL DEFAULT 0,
+        last_shift_started_at TEXT,
+        last_shift_ended_at   TEXT,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL,
+        last_login_at TEXT
+      );
+      INSERT INTO users_new (id, name, username, email, password_hash, role, active, account_status,
+                             availability, must_change_password, last_shift_started_at, last_shift_ended_at,
+                             created_at, updated_at, last_login_at)
+      SELECT id, name, username, email, password_hash,
+             CASE role WHEN 'noc_engineer' THEN 'noc_operator' ELSE role END,
+             active, account_status,
+             CASE availability WHEN 'online' THEN 'onsite' WHEN 'offline' THEN 'offsite' ELSE availability END,
+             must_change_password, last_shift_started_at, last_shift_ended_at,
+             created_at, updated_at, last_login_at
+      FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_new RENAME TO users;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE);
+    `);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    db.exec('PRAGMA foreign_keys = ON');
+    throw err;
+  }
+  db.exec('PRAGMA foreign_keys = ON');
+}
+
+migrateRolesAndAvailability();
+
 /* ---------- seeding ---------- */
 
 const DEFAULT_SLA = {
@@ -423,7 +477,7 @@ function seed() {
         const id = newId('usr');
         db.prepare(
           `INSERT INTO users (id, name, email, password_hash, role, active, availability, created_at, updated_at)
-           VALUES (?, ?, ?, NULL, 'super_admin', 1, 'offline', ?, ?)`
+           VALUES (?, ?, ?, NULL, 'super_admin', 1, 'offsite', ?, ?)`
         ).run(id, admin.name, admin.email, now(), now());
         const { token } = createSetupToken(id, 'initial', null, 7);
         created.push({ email: admin.email, role: 'super_admin', token, days: 7 });

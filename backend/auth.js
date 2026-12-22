@@ -10,6 +10,10 @@ const { db, now, hashToken, verifyPassword } = require('./db');
 const SESSION_COOKIE = 'noc_session';
 const SESSION_DAYS = 7;
 const ADMIN_ROLES = ['admin', 'super_admin'];
+// Roles that can read every data centre's tickets but cannot change them.
+const READ_ONLY_ROLES = ['management'];
+// Roles with no ticket access at all (permissions still to be defined).
+const NO_ACCESS_ROLES = ['customer', 'client'];
 
 /* ---------- sessions ---------- */
 
@@ -124,34 +128,45 @@ function userDataCentreIds(userId) {
 
 function accessibleDataCentreIds(user) {
   if (!user) return [];
-  // Admins and NOC engineers are authorized across every registered site.
-  if (isAdmin(user) || user.role === 'noc_engineer') {
+  // Admins, NOC Operators and Management are authorized across every site.
+  if (isAdmin(user) || user.role === 'noc_operator' || READ_ONLY_ROLES.includes(user.role)) {
     return db.prepare('SELECT id FROM data_centres').all().map((r) => r.id);
   }
+  if (NO_ACCESS_ROLES.includes(user.role)) return [];
   return userDataCentreIds(user.id);
 }
 
 function canAccessDataCentre(user, dcId) {
   if (!user || !dcId) return false;
-  if (isAdmin(user) || user.role === 'noc_engineer') {
+  if (isAdmin(user) || user.role === 'noc_operator' || READ_ONLY_ROLES.includes(user.role)) {
     return Boolean(db.prepare('SELECT 1 FROM data_centres WHERE id = ?').get(dcId));
   }
+  if (NO_ACCESS_ROLES.includes(user.role)) return false;
   return userDataCentreIds(user.id).includes(dcId);
 }
 
 function canSeeTicket(user, ticket) {
   if (!user) return false;
   if (isAdmin(user)) return true;
-  if (user.role === 'noc_engineer') return canAccessDataCentre(user, ticket.data_centre_id);
-  if (user.role === 'technician') return ticket.assignee_id === user.id;
+  if (user.role === 'noc_operator') return canAccessDataCentre(user, ticket.data_centre_id);
+  if (READ_ONLY_ROLES.includes(user.role)) return true;
+  if (user.role === 'technician') {
+    return ticket.assignee_id === user.id || Boolean(
+      db.prepare('SELECT 1 FROM ticket_assignees WHERE ticket_id = ? AND user_id = ?').get(ticket.id, user.id)
+    );
+  }
   return false;
 }
 
 function canWorkOnTicket(user, ticket) {
   if (!user) return false;
   if (isAdmin(user)) return true;
-  if (user.role === 'noc_engineer') return canAccessDataCentre(user, ticket.data_centre_id);
-  if (user.role === 'technician') return ticket.assignee_id === user.id;
+  if (user.role === 'noc_operator') return canAccessDataCentre(user, ticket.data_centre_id);
+  if (user.role === 'technician') {
+    return ticket.assignee_id === user.id || Boolean(
+      db.prepare('SELECT 1 FROM ticket_assignees WHERE ticket_id = ? AND user_id = ?').get(ticket.id, user.id)
+    );
+  }
   return false;
 }
 
@@ -170,6 +185,8 @@ function validatePassword(password) {
 module.exports = {
   SESSION_COOKIE,
   ADMIN_ROLES,
+  READ_ONLY_ROLES,
+  NO_ACCESS_ROLES,
   createSession,
   cookieOptions,
   sessionUser,

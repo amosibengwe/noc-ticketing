@@ -1,4 +1,4 @@
-# NOC Desk – Data Centre Incident & Ticket Management
+﻿# NOC Desk â€“ Data Centre Incident & Ticket Management
 
 A centralized, multi-user NOC ticketing platform: log an alert found in a system
 (especially a data centre), assign it to a technician, track its SLA and notify the
@@ -37,12 +37,12 @@ node server.js
 The legacy PowerShell backend (`start.ps1` / `server/server.ps1`) is still in the
 repo for reference but no longer runs the application.
 
-## First run – initial administrators
+## First run â€“ initial administrators
 
 On first start the system creates two Super Administrator accounts as **pending**:
 
-- Amos – `amos.michael@globotech.africa`
-- Msangi – `msangiibrahim5@gmail.com`
+- Amos â€“ `amos.michael@globotech.africa`
+- Msangi â€“ `msangiibrahim5@gmail.com`
 
 Nobody gets admin access just by using one of those emails. Each account is
 activated with a **one-time setup token** generated at first start:
@@ -61,8 +61,10 @@ reset link, or remove the data volume to re-seed a fresh install (this deletes d
 | --- | --- |
 | **Super Administrator** | Everything, across every data centre. Can create other administrators. |
 | **Administrator** | Full system management: users, data centres, tickets, SLA, AIVA settings, audit log. |
-| **NOC Engineer** | Works across every data centre: alarm console, creates tickets from alarms, assigns ON SHIFT technicians, manages tickets. |
-| **Technician** | Scoped to one data centre and their assigned tickets: acknowledges, updates progress, adds notes, records resolution, and toggles their own ON SHIFT / OFF SHIFT status. |
+| **NOC Operator** | Works across every data centre: alarm console, creates tickets from alarms, assigns ONSITE technicians, manages tickets. |
+| **Technician** | Scoped to one data centre and their assigned tickets: acknowledges, updates progress, adds notes, records resolution, and toggles their own ONSITE / OFFSITE status. Cannot create tickets. |
+| **Management** | Read-only across all tickets: can view tickets and comment on them. Cannot create, edit, assign, close or delete tickets. |
+| **Customer / Client** | No ticket access yet - permissions are still to be defined. |
 
 All restrictions are enforced by the backend API, not just hidden in the UI.
 Administrators manage NOC users under **NOC users**: create users, assign roles and
@@ -88,7 +90,7 @@ Active + ON SHIFT technicians can be assigned tickets. Schema migration:
 
 Each data centre has a name, unique code, location, description, status and an
 optional **AIVA site ID**. Technicians are assigned to exactly one data centre;
-NOC Engineers cover all sites. Alarms, tickets and staff are scoped per data centre.
+NOC Operators cover all sites. Alarms, tickets and staff are scoped per data centre.
 
 ## AIVA integration
 
@@ -98,9 +100,9 @@ to the browser.
 - Gateway: `https://gateway.aivacloud.net`
 - Active alarms: `GET /api/realtimeread/alarms` filtered by `site_id`, with
   `Authorization: <session token>`.
-- Each data centre's AIVA `site_id` is set in **Data centres → Edit**.
+- Each data centre's AIVA `site_id` is set in **Data centres â†’ Edit**.
 - Background sync runs every `intervalSeconds` (default 120 s) when auto-sync is on.
-- The token is configured in **Settings → AIVA integration**. A token is required;
+- The token is configured in **Settings â†’ AIVA integration**. A token is required;
   AIVA cannot be read without auth. Prefer an API key / service account issued by
   the AIVA owners over a short-lived browser session token.
 - Alarms are matched to data centres by AIVA `site_id`, never by approximate names.
@@ -112,23 +114,23 @@ to the browser.
 ## Ticket workflow
 
 1. Alarm arrives from AIVA (or is logged manually).
-2. NOC Engineer selects the data centre, reviews the filtered alarms, bulk-selects
-   them and assigns them to available technicians – one traceable ticket per alarm.
-3. Technician acknowledges → in progress → records resolution → resolved.
-4. NOC Engineer closes it. Every change is recorded in the ticket activity history.
+2. NOC Operator selects the data centre, reviews the filtered alarms, bulk-selects
+   them and assigns them to available technicians â€“ one traceable ticket per alarm.
+3. Technician acknowledges â†’ in progress â†’ records resolution â†’ resolved.
+4. NOC Operator closes it. Every change is recorded in the ticket activity history.
 
-Statuses: **New → Acknowledged → In Progress → Resolved → Closed**.
+Statuses: **New â†’ Acknowledged â†’ In Progress â†’ Resolved â†’ Closed**.
 
 ## SLA policy
 
 | Severity | Response | Resolve |
 | -------- | -------- | ------- |
-| P1 – Critical | 15 min | 4 h |
-| P2 – High | 30 min | 8 h |
-| P3 – Medium | 2 h | 24 h |
-| P4 – Low | 8 h | 72 h |
+| P1 â€“ Critical | 15 min | 4 h |
+| P2 â€“ High | 30 min | 8 h |
+| P3 â€“ Medium | 2 h | 24 h |
+| P4 â€“ Low | 8 h | 72 h |
 
-Configurable by administrators in **Settings → SLA policy**. The response clock
+Configurable by administrators in **Settings â†’ SLA policy**. The response clock
 stops at acknowledgement; the resolve clock runs to resolution.
 
 ## Security
@@ -145,7 +147,7 @@ stops at acknowledgement; the resolve clock runs to resolution.
 - SQLite database + secret key in the data dir (`/data` in Docker, `backend/data` locally).
 - Back up the whole volume/directory: `docker run --rm -v noc-ticketing_noc-data:/data -v "%cd%":/backup alpine tar czf /backup/noc-backup.tgz /data`
 - Tickets from the old localStorage version can be migrated by an administrator:
-  **Tickets → Import** reads the previous export/`nocdesk.v1` state in the browser.
+  **Tickets â†’ Import** reads the previous export/`nocdesk.v1` state in the browser.
 
 ## Tests
 
@@ -174,3 +176,4 @@ Dockerfile              Node.js production image
 docker-compose.yml      one-command Docker run with persistent volume
 .github/workflows/docker.yml  CI: build the Docker image
 ```
+

@@ -52,7 +52,7 @@ app.use((req, res, next) => {
 });
 
 const asyncH = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-const USER_ROLES = ['super_admin', 'admin', 'noc_engineer', 'technician'];
+const USER_ROLES = ['super_admin', 'admin', 'noc_operator', 'technician', 'management', 'customer', 'client'];
 const STATUSES = ['New', 'Acknowledged', 'In Progress', 'Resolved', 'Closed'];
 
 /* ============================================================
@@ -76,7 +76,6 @@ function dcRow(row) {
 function userRow(row) {
   if (!row) return null;
   const accountStatus = row.account_status || (row.active ? 'Active' : 'Inactive');
-  const onShift = row.availability === 'online';
   return {
     id: row.id,
     name: row.name,
@@ -85,7 +84,7 @@ function userRow(row) {
     role: row.role,
     active: Boolean(row.active) && accountStatus === 'Active',
     accountStatus,
-    availability: onShift ? 'ON_SHIFT' : 'OFF_SHIFT',
+    availability: row.availability === 'onsite' ? 'ONSITE' : 'OFFSITE',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     lastLoginAt: row.last_login_at,
@@ -194,12 +193,16 @@ function nextTicketNumber() {
 
 function ticketScopeClause(user, alias = 't') {
   if (isAdmin(user)) return { sql: '1=1', params: [] };
-  if (user.role === 'noc_engineer') {
+  if (user.role === 'noc_operator' || user.role === 'management') {
     const ids = accessibleDataCentreIds(user);
     if (!ids.length) return { sql: '1=0', params: [] };
     return { sql: `${alias}.data_centre_id IN (${ids.map(() => '?').join(',')})`, params: ids };
   }
-  return { sql: `${alias}.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = ${alias}.id AND ta.user_id = ?)`, params: [user.id, user.id] };
+  if (user.role === 'technician') {
+    return { sql: `${alias}.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = ${alias}.id AND ta.user_id = ?)`, params: [user.id, user.id] };
+  }
+  // Customer / Client: no ticket access yet.
+  return { sql: '1=0', params: [] };
 }
 
 function mePayload(user) {
@@ -214,8 +217,14 @@ function mePayload(user) {
     permissions: {
       isAdmin: isAdmin(user),
       isSuperAdmin: user.role === 'super_admin',
-      isEngineer: user.role === 'noc_engineer' || isAdmin(user),
+      isOperator: user.role === 'noc_operator',
+      isEngineer: user.role === 'noc_operator' || isAdmin(user),
       isTechnician: user.role === 'technician',
+      isManagement: user.role === 'management',
+      hasNoTicketAccess: user.role === 'customer' || user.role === 'client',
+      canCreateTickets: user.role === 'noc_operator' || isAdmin(user),
+      canModifyTickets: user.role === 'noc_operator' || isAdmin(user) || user.role === 'technician',
+      canComment: user.role === 'management' || user.role === 'noc_operator' || isAdmin(user),
       canManageUsers: isAdmin(user),
       canManageDataCentres: isAdmin(user),
       canManageAiva: isAdmin(user),
@@ -333,7 +342,7 @@ function activeAdminCount(excludeId) {
 
 function forceOffShift(userId) {
   const ts = now();
-  db.prepare("UPDATE users SET availability = 'offline', last_shift_ended_at = ?, updated_at = ? WHERE id = ?")
+  db.prepare("UPDATE users SET availability = 'offsite', last_shift_ended_at = ?, updated_at = ? WHERE id = ?")
     .run(ts, ts, userId);
 }
 
@@ -370,7 +379,7 @@ app.get('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
   res.json(users);
 });
 
-app.get('/api/users/technicians', requireAuth, (req, res) => {
+app.get('/api/users/technicians', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
   const { dataCentreId } = req.query;
   if (!dataCentreId) return res.status(400).json({ error: 'dataCentreId is required' });
   if (!canAccessDataCentre(req.user, dataCentreId)) return res.status(403).json({ error: 'No access to that data centre' });
@@ -388,7 +397,7 @@ app.get('/api/users/technicians', requireAuth, (req, res) => {
   res.json(rows.map((u) => ({
     ...userRow(u),
     activeTickets: workload.get(u.id).c,
-    eligible: u.availability === 'online',
+    eligible: u.availability === 'onsite',
   })));
 });
 
@@ -447,7 +456,7 @@ app.post('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
     db.prepare(
       `INSERT INTO users (id, name, username, email, password_hash, role, active, account_status,
                           availability, must_change_password, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'offline', 0, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'offsite', 0, ?, ?)`
     ).run(id, name, username, email, passwordHash, role, active, accountStatus, now(), now());
     const insDc = db.prepare('INSERT INTO user_data_centres (user_id, data_centre_id) VALUES (?, ?)');
     for (const dcId of dcIds) insDc.run(id, dcId);
@@ -647,8 +656,8 @@ app.delete('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =
 });
 
 function setShift(req, res, shift) {
-  if (!['ON_SHIFT', 'OFF_SHIFT'].includes(shift)) {
-    return res.status(400).json({ error: 'Shift must be ON_SHIFT or OFF_SHIFT' });
+  if (!['ONSITE', 'OFFSITE'].includes(shift)) {
+    return res.status(400).json({ error: 'Status must be ONSITE or OFFSITE' });
   }
   const row = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
   if (!row) return res.status(404).json({ error: 'User not found' });
@@ -656,15 +665,15 @@ function setShift(req, res, shift) {
     return res.status(403).json({ error: 'Your account is not active' });
   }
   if (row.role !== 'technician') {
-    return res.status(403).json({ error: 'Only technicians have a shift status' });
+    return res.status(403).json({ error: 'Only technicians have an onsite status' });
   }
 
   const ts = now();
-  if (shift === 'ON_SHIFT') {
-    db.prepare("UPDATE users SET availability = 'online', last_shift_started_at = ?, updated_at = ? WHERE id = ?")
+  if (shift === 'ONSITE') {
+    db.prepare("UPDATE users SET availability = 'onsite', last_shift_started_at = ?, updated_at = ? WHERE id = ?")
       .run(ts, ts, req.user.id);
   } else {
-    db.prepare("UPDATE users SET availability = 'offline', last_shift_ended_at = ?, updated_at = ? WHERE id = ?")
+    db.prepare("UPDATE users SET availability = 'offsite', last_shift_ended_at = ?, updated_at = ? WHERE id = ?")
       .run(ts, ts, req.user.id);
   }
   audit(actorRef(req.user), 'user.shift', 'user', req.user.id, { shift }, clientIp(req));
@@ -675,12 +684,12 @@ app.post('/api/users/me/shift', requireAuth, (req, res) => {
   setShift(req, res, (req.body || {}).shift);
 });
 
-// Legacy alias used by older clients.
+// Legacy alias used by older clients (online/offline and ON_SHIFT/OFF_SHIFT).
 app.post('/api/users/me/availability', requireAuth, (req, res) => {
   const value = (req.body || {}).availability;
-  const shift = value === 'online' || value === 'ON_SHIFT'
-    ? 'ON_SHIFT'
-    : value === 'offline' || value === 'OFF_SHIFT' ? 'OFF_SHIFT' : value;
+  const shift = ['onsite', 'online', 'ON_SHIFT', 'ONSITE'].includes(value)
+    ? 'ONSITE'
+    : ['offsite', 'offline', 'OFF_SHIFT', 'OFFSITE'].includes(value) ? 'OFFSITE' : value;
   setShift(req, res, shift);
 });
 
@@ -689,9 +698,9 @@ app.post('/api/users/me/availability', requireAuth, (req, res) => {
    ============================================================ */
 
 function dcWithCounts(row, user) {
-  // NOC Engineers are not scoped to a site, so every DC shows the full pool.
+  // NOC Operators are not scoped to a site, so every DC shows the full pool.
   const engineers = db.prepare(
-    "SELECT COUNT(*) AS c FROM users WHERE role = 'noc_engineer' AND active = 1 AND account_status = 'Active'"
+    "SELECT COUNT(*) AS c FROM users WHERE role = 'noc_operator' AND active = 1 AND account_status = 'Active'"
   ).get().c;
   const technicians = db.prepare(
     `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
@@ -700,7 +709,7 @@ function dcWithCounts(row, user) {
   const techniciansOnline = db.prepare(
     `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
      WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
-       AND u.account_status = 'Active' AND u.availability = 'online'`
+       AND u.account_status = 'Active' AND u.availability = 'onsite'`
   ).get(row.id).c;
   const openTickets = db.prepare(
     "SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status NOT IN ('Resolved','Closed')"
@@ -838,13 +847,13 @@ function validateAssignees(actor, dcId, userIds) {
     if (u.role === 'technician') {
       const inDc = db.prepare('SELECT 1 FROM user_data_centres WHERE user_id = ? AND data_centre_id = ?').get(u.id, dcId);
       if (!inDc) return { error: `${u.name} is not assigned to this data centre` };
-      if (u.availability !== 'online') return { error: `${u.name} is not ON SHIFT and cannot be assigned` };
+      if (u.availability !== 'onsite') return { error: `${u.name} is OFFSITE and cannot be assigned` };
     }
   }
   return { users };
 }
 
-app.post('/api/tickets', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+app.post('/api/tickets', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
   const body = req.body || {};
   const { title, system, dataCentreId, description = '' } = body;
   if (!title || !system || !dataCentreId) return res.status(400).json({ error: 'Title, affected system and data centre are required' });
@@ -881,7 +890,7 @@ app.post('/api/tickets', requireAuth, requireRole(['noc_engineer', 'admin', 'sup
   res.status(201).json(ticketPublic(getTicketRow(id), { withActivity: true }));
 });
 
-app.post('/api/tickets/from-alarms', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+app.post('/api/tickets/from-alarms', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
   const { dataCentreId, alarmIds = [], technicianIds = [] } = req.body || {};
   if (!dataCentreId) return res.status(400).json({ error: 'dataCentreId is required' });
   if (!Array.isArray(alarmIds) || alarmIds.length === 0) return res.status(400).json({ error: 'Select at least one alarm' });
@@ -992,7 +1001,7 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
   }
 
   if (body.severity !== undefined && body.severity !== t.severity) {
-    if (!admin && req.user.role !== 'noc_engineer') return res.status(403).json({ error: 'Only NOC Engineers or administrators can change priority' });
+    if (!admin && req.user.role !== 'noc_operator') return res.status(403).json({ error: 'Only NOC Operators or administrators can change priority' });
     if (!['P1', 'P2', 'P3', 'P4'].includes(body.severity)) return res.status(400).json({ error: 'Invalid severity' });
     changes.severity = body.severity;
     activity.push(['status', `Priority changed ${t.severity} → ${body.severity}`]);
@@ -1053,7 +1062,9 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
 app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
   const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
   if (!t) return res.status(404).json({ error: 'Ticket not found' });
-  if (!canWorkOnTicket(req.user, t)) return res.status(403).json({ error: 'No access to this ticket' });
+  // Management may comment on any ticket they can read; everyone else must be able to work on it.
+  const mayComment = canWorkOnTicket(req.user, t) || (req.user.role === 'management' && canSeeTicket(req.user, t));
+  if (!mayComment) return res.status(403).json({ error: 'No access to this ticket' });
   const text = String((req.body || {}).text || '').trim();
   if (!text) return res.status(400).json({ error: 'Note text is required' });
   addActivity(t.id, req.user, 'note', text);
@@ -1166,7 +1177,7 @@ function alarmPublic(row) {
   };
 }
 
-app.get('/api/alarms', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+app.get('/api/alarms', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
   const { dataCentreId, includeCleared } = req.query;
   const dcIds = accessibleDataCentreIds(req.user);
   if (!dcIds.length) return res.json([]);
@@ -1185,7 +1196,7 @@ app.get('/api/alarms', requireAuth, requireRole(['noc_engineer', 'admin', 'super
   res.json(rows.map(alarmPublic));
 });
 
-app.post('/api/alarms/sync', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), asyncH(async (req, res) => {
+app.post('/api/alarms/sync', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), asyncH(async (req, res) => {
   const result = await aiva.syncAll(actorRef(req.user), clientIp(req));
   if (!isAdmin(req.user)) {
     const allowed = new Set(accessibleDataCentreIds(req.user));
@@ -1204,7 +1215,7 @@ app.post('/api/alarms/import', requireAuth, requireRole(ADMIN_ROLES), (req, res)
   }
 });
 
-app.get('/api/aiva/status', requireAuth, requireRole(['noc_engineer', 'admin', 'super_admin']), (req, res) => {
+app.get('/api/aiva/status', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
   const cfg = aiva.publicAivaConfig();
   const dcIds = accessibleDataCentreIds(req.user);
   if (!isAdmin(req.user)) {
@@ -1243,7 +1254,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Resolved','Closed')").get().c;
     const users = db.prepare("SELECT COUNT(*) AS c FROM users WHERE active = 1 AND account_status = 'Active'").get().c;
     const techTotal = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active'").get().c;
-    const techOnline = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active' AND availability = 'online'").get().c;
+    const techOnline = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active' AND availability = 'onsite'").get().c;
     const alarmsActive = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE is_cleared = 0').get().c;
     const byDc = db.prepare(
       `SELECT dc.id, dc.name, dc.code,
@@ -1277,7 +1288,32 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     });
   }
 
-  if (user.role === 'noc_engineer') {
+  if (user.role === 'management') {
+    const total = db.prepare('SELECT COUNT(*) AS c FROM tickets').get().c;
+    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status NOT IN ('Resolved','Closed')").get().c;
+    const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status NOT IN ('Resolved','Closed')").get().c;
+    const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Resolved','Closed')").get().c;
+    const alarmsActive = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE is_cleared = 0').get().c;
+    const byDc = db.prepare(
+      `SELECT dc.id, dc.name, dc.code,
+        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id) AS total,
+        (SELECT COUNT(*) FROM tickets t WHERE t.data_centre_id = dc.id AND t.status NOT IN ('Resolved','Closed')) AS open,
+        (SELECT COUNT(*) FROM alarms a WHERE a.data_centre_id = dc.id AND a.is_cleared = 0) AS alarms
+       FROM data_centres dc ORDER BY dc.name`
+    ).all();
+    return res.json({
+      role: user.role,
+      totals: { tickets: total, open, critical, resolved, alarmsActive },
+      ticketsByDc: byDc,
+      recentActivity,
+    });
+  }
+
+  if (user.role === 'customer' || user.role === 'client') {
+    return res.json({ role: user.role, totals: {}, ticketsByDc: [], recentActivity: [], limited: true });
+  }
+
+  if (user.role === 'noc_operator') {
     const dcIds = accessibleDataCentreIds(user);
     const dcs = db.prepare('SELECT * FROM data_centres WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(dcIds));
     const perDc = dcIds.map((dcId) => {
@@ -1290,7 +1326,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
         availableTechnicians: db.prepare(
           `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
            WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
-             AND u.account_status = 'Active' AND u.availability = 'online'`
+             AND u.account_status = 'Active' AND u.availability = 'onsite'`
         ).get(dcId).c,
         technicians: db.prepare(
           `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
@@ -1322,7 +1358,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
   ).all(user.id);
   res.json({
     role: user.role,
-    availability: db.prepare('SELECT availability FROM users WHERE id = ?').get(user.id).availability === 'online' ? 'ON_SHIFT' : 'OFF_SHIFT',
+    availability: db.prepare('SELECT availability FROM users WHERE id = ?').get(user.id).availability === 'onsite' ? 'ONSITE' : 'OFFSITE',
     totals: {
       assigned: count(),
       new: count("AND status = 'New'"),
