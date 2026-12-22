@@ -1931,3 +1931,76 @@ button { cursor: pointer; }
 .notif-state.new { color: #03111f; background: var(--accent); }
 .notif-state.opened { color: var(--faint); border: 1px solid var(--line-2); }
 .notification-item.opened { opacity: 0.75; }
+
+/* ---------- Composer attachments ---------- */
+
+.composer-input-row { display: flex; gap: 9px; align-items: flex-start; }
+.composer-input-row textarea { flex: 1; }
+
+.composer-plus {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 21px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+.composer-plus:hover { color: var(--text); border-color: var(--accent); background: var(--panel-3); }
+
+.pending-files { display: flex; flex-wrap: wrap; gap: 7px; }
+.pending-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  border-radius: 999px;
+  padding: 3px 5px 3px 11px;
+  font-size: 11.5px;
+  max-width: 100%;
+}
+.pending-file .pf-name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-file .pf-size { color: var(--faint); font-family: var(--mono); font-size: 10px; }
+.pending-file button {
+  border: none;
+  background: var(--panel-3);
+  color: var(--muted);
+  border-radius: 50%;
+  width: 18px;
+  height: 18px;
+  line-height: 1;
+}
+.pending-file button:hover { color: var(--p1); }
+
+/* Attachments inside conversation bubbles */
+.msg-attachment { display: block; margin-top: 6px; text-decoration: none; }
+.msg-attachment.image img {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+}
+.msg-attachment.image .ma-name { display: block; color: var(--faint); font-size: 10.5px; margin-top: 3px; }
+.msg-attachment.doc {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  border-radius: 10px;
+  padding: 8px 12px;
+  color: var(--text);
+  min-width: 230px;
+}
+.msg-attachment.doc:hover { border-color: var(--accent); }
+.msg-attachment .ma-icon { font-size: 17px; color: var(--accent); }
+.msg-attachment .ma-main { flex: 1; min-width: 0; }
+.msg-attachment .ma-name { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg-attachment .ma-size { color: var(--faint); font-size: 10.5px; }
+.msg-attachment .ma-dl { color: var(--accent); font-size: 11px; white-space: nowrap; }

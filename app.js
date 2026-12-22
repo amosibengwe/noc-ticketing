@@ -61,6 +61,7 @@ const S = {
   alarms: [],
   alarmDcId: '',
   alarmSelection: new Set(),
+  pendingFiles: [],
   aiva: null,
   settings: { sla: {}, org: {} },
   dashboard: null,
@@ -831,6 +832,7 @@ function renderTicketView() {
   if (canReply) {
     $('#replyText').value = composerValue;
     $('#composerHint').textContent = `Replying as ${S.user.name} · ${roleLabel(S.user.role)}`;
+    renderPendingFiles();
   }
 }
 
@@ -856,27 +858,67 @@ function renderTicketDetails(t) {
 
 function renderConversation(t) {
   const meId = S.user.id;
-  const entries = t.activity || [];
-  $('#conversation').innerHTML = entries.length
-    ? entries.map((a) => {
-      if (a.type === 'note') {
-        const mine = a.actorId === meId;
-        return `
-          <div class="msg ${mine ? 'right' : 'left'}" data-msg-id="${a.id}">
-            <span class="user-avatar" aria-hidden="true">${esc(initials(a.actor))}</span>
-            <div class="msg-body">
-              <div class="msg-head">
-                <strong>${esc(a.actor)}</strong>
-                <span class="chip chip-role-${esc(a.role)}">${esc(roleLabel(a.role))}</span>
-                <span class="msg-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
-              </div>
-              <div class="msg-bubble">${esc(a.text)}</div>
+  // Only real messages are shown: replies and attachments. System events
+  // (state changes, assignments, tags...) are kept in the database and the
+  // live activity panel but are never displayed in the conversation.
+  const messages = (t.activity || []).filter((a) => a.type === 'note' || a.type === 'attachment');
+  $('#conversation').innerHTML = messages.length
+    ? messages.map((a) => {
+      const mine = a.actorId === meId;
+      const files = a.attachments || [];
+      return `
+        <div class="msg ${mine ? 'right' : 'left'}" data-msg-id="${a.id}">
+          <span class="user-avatar" aria-hidden="true">${esc(initials(a.actor))}</span>
+          <div class="msg-body">
+            <div class="msg-head">
+              <strong>${esc(a.actor)}</strong>
+              <span class="chip chip-role-${esc(a.role)}">${esc(roleLabel(a.role))}</span>
+              <span class="msg-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
             </div>
-          </div>`;
-      }
-      return `<div class="sys-line"><span>${esc(a.text)}</span><time title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</time></div>`;
+            ${a.type === 'note' ? `<div class="msg-bubble">${esc(a.text)}</div>` : ''}
+            ${files.map((f) => renderAttachment(f)).join('')}
+          </div>
+        </div>`;
     }).join('')
     : '<p class="muted">No messages yet. Start the conversation below.</p>';
+}
+
+function fmtFileSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function renderAttachment(f) {
+  const url = `/api/attachments/${encodeURIComponent(f.id)}`;
+  const isImage = /^image\/(png|jpeg|gif|webp)$/.test(f.mime || '');
+  if (isImage) {
+    return `<a class="msg-attachment image" href="${url}" target="_blank" rel="noopener">
+      <img src="${url}" alt="${esc(f.filename)}" loading="lazy" />
+      <span class="ma-name">${esc(f.filename)}</span></a>`;
+  }
+  const icon = /^image\//.test(f.mime || '') ? '▣' : /pdf/.test(f.mime || '') ? '◫' : '▤';
+  return `<a class="msg-attachment doc" href="${url}">
+    <span class="ma-icon" aria-hidden="true">${icon}</span>
+    <span class="ma-main">
+      <span class="ma-name">${esc(f.filename)}</span>
+      <span class="ma-size">${fmtFileSize(f.size)}</span>
+    </span>
+    <span class="ma-dl">Download</span></a>`;
+}
+
+function renderPendingFiles() {
+  const box = $('#pendingFiles');
+  if (!box) return;
+  box.classList.toggle('hidden', S.pendingFiles.length === 0);
+  box.innerHTML = S.pendingFiles.map((f, i) => `
+    <span class="pending-file">
+      <span class="pf-icon" aria-hidden="true">${/^image\//.test(f.type) ? '▣' : '▤'}</span>
+      <span class="pf-name" title="${esc(f.name)}">${esc(f.name)}</span>
+      <span class="pf-size">${fmtFileSize(f.size)}</span>
+      <button type="button" data-remove-file="${i}" aria-label="Remove ${esc(f.name)}">×</button>
+    </span>`).join('');
 }
 
 function renderTicketSide(t) {
@@ -1006,12 +1048,27 @@ function mayTag() {
 async function sendReply() {
   if (!S.ticket) return;
   const text = $('#replyText').value.trim();
-  if (!text) return toast('Write a reply first');
+  const files = [...S.pendingFiles];
+  if (!text && !files.length) return toast('Write a reply or attach a file first');
   try {
-    S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
-    renderTicketView();
+    for (const file of files) {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch(`/api/tickets/${S.ticket.id}/attachments`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'noc-desk' },
+        body: form,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((data && data.error) || `Upload failed (${res.status})`);
+      S.ticket = data;
+    }
+    if (text) S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
+    S.pendingFiles = [];
     $('#replyText').value = '';
-    toast('Reply sent');
+    renderTicketView();
+    toast(files.length ? 'Reply sent with attachment(s)' : 'Reply sent');
   } catch (ex) {
     toast(ex.message);
   }
@@ -1932,6 +1989,22 @@ function initEvents() {
   // Ticket page: conversation, composer, side panel
   $('#btnBackToQueue').addEventListener('click', () => { stopTicketPoll(); navigate('tickets'); });
   $('#btnSendReply').addEventListener('click', sendReply);
+  $('#btnAttach').addEventListener('click', () => $('#attachInput').click());
+  $('#attachInput').addEventListener('change', (e) => {
+    const MAX = 10 * 1024 * 1024;
+    for (const file of e.target.files) {
+      if (file.size > MAX) { toast(`${file.name} is larger than 10 MB and was skipped`); continue; }
+      S.pendingFiles.push(file);
+    }
+    e.target.value = '';
+    renderPendingFiles();
+  });
+  $('#pendingFiles').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-remove-file]');
+    if (!btn) return;
+    S.pendingFiles.splice(Number(btn.dataset.removeFile), 1);
+    renderPendingFiles();
+  });
   $('#replyText').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendReply(); }
   });

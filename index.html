@@ -189,7 +189,12 @@
                 <div id="conversation" class="conversation"></div>
 
                 <div id="composer" class="composer hidden">
-                  <textarea id="replyText" rows="3" placeholder="Write a reply… (Ctrl+Enter to send)"></textarea>
+                  <div id="pendingFiles" class="pending-files hidden"></div>
+                  <div class="composer-input-row">
+                    <button class="composer-plus" id="btnAttach" type="button" title="Attach a picture or document (max 10 MB)" aria-label="Attach a file">+</button>
+                    <input type="file" id="attachInput" multiple hidden />
+                    <textarea id="replyText" rows="3" placeholder="Write a reply… (Ctrl+Enter to send)"></textarea>
+                  </div>
                   <div class="composer-actions">
                     <span class="small-note" id="composerHint"></span>
                     <button class="btn primary" id="btnSendReply" type="button">Send reply</button>
