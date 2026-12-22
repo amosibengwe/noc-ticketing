@@ -197,8 +197,45 @@
                 <button class="btn ghost" id="btnClearEmpty" type="button">Clear filters</button>
               </div>
             </div>
-            <aside id="detailPanel" class="detail hidden" aria-label="Ticket details"></aside>
           </section>
+        </section>
+
+        <!-- Ticket detail (layout follows the reference image) -->
+        <section id="view-ticket" class="view hidden">
+          <div class="ticket-topline">
+            <button class="btn ghost small" id="btnBackToQueue" type="button">← Back to queue</button>
+            <div class="view-actions" id="ticketHeadActions"></div>
+          </div>
+
+          <header class="ticket-hero">
+            <h1 id="tvTitle">Ticket</h1>
+            <p class="ticket-meta-line" id="tvMeta"></p>
+            <div class="ticket-badges" id="tvBadges"></div>
+          </header>
+
+          <div class="ticket-layout">
+            <div class="ticket-main">
+              <article class="ticket-details" id="tvDetails"></article>
+
+              <section class="conversation-wrap">
+                <h2 class="conv-title">Conversation</h2>
+                <div id="conversation" class="conversation"></div>
+
+                <div id="composer" class="composer hidden">
+                  <textarea id="replyText" rows="3" placeholder="Write a reply… (Ctrl+Enter to send)"></textarea>
+                  <div class="composer-actions">
+                    <span class="small-note" id="composerHint"></span>
+                    <button class="btn primary" id="btnSendReply" type="button">Send reply</button>
+                  </div>
+                </div>
+                <p id="composerBlocked" class="composer-blocked hidden">You can view this ticket but you are not allowed to reply.</p>
+              </section>
+            </div>
+
+            <aside class="ticket-side">
+              <div class="side-panel" id="tvSide"></div>
+            </aside>
+          </div>
         </section>
 
         <!-- Alarm console -->

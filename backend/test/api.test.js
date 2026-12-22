@@ -451,6 +451,26 @@ async function main() {
     check('Onsite status persists after logout/login', techRelogin.json.user.availability === 'ONSITE');
     const offsite = await api('POST', '/api/users/me/shift', { shift: 'OFFSITE' }, techRelogin.cookie);
     check('technician can switch to Offsite', offsite.status === 200 && offsite.json.availability === 'OFFSITE');
+
+    console.log('\n[19] Ticket conversation & subscriptions');
+    const techCookie = techRelogin.cookie;
+    check('technician subscribes to their ticket',
+      (await api('POST', `/api/tickets/${ticket1Id}/subscribe`, {}, techCookie)).json.subscribed === true);
+    const detail = await api('GET', `/api/tickets/${ticket1Id}`, undefined, techCookie);
+    check('ticket detail reports subscription',
+      detail.json.subscribed === true && detail.json.subscriberCount >= 1);
+    check('activity entries carry the actor role',
+      detail.json.activity.some((a) => a.role === 'technician'));
+    await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'Ping from the engineer' }, eng);
+    const subscriberNotifs = await api('GET', '/api/notifications', undefined, techCookie);
+    check('subscriber receives an update notification',
+      subscriberNotifs.json.items.some((n) => n.type === 'ticket_activity'));
+    check('technician unsubscribes',
+      (await api('DELETE', `/api/tickets/${ticket1Id}/subscribe`, undefined, techCookie)).json.subscribed === false);
+    check('customer cannot subscribe to a ticket',
+      (await api('POST', `/api/tickets/${ticket1Id}/subscribe`, {}, cust)).status === 403);
+    check('customer cannot reply to a ticket',
+      (await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'hi' }, cust)).status === 403);
   } finally {
     child.kill();
   }

@@ -106,6 +106,17 @@ function addActivity(ticketId, actor, type, text, message) {
     `INSERT INTO ticket_activity (ticket_id, actor_id, actor_name, type, text, message, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(ticketId, actor ? actor.id : null, actor ? actor.name : 'system', type, text, message || null, now());
+
+  // Live updates for everyone subscribed to the ticket (except the actor).
+  const subscribers = db.prepare(
+    'SELECT user_id FROM ticket_subscriptions WHERE ticket_id = ? AND user_id != ?'
+  ).all(ticketId, actor ? actor.id : '');
+  if (subscribers.length) {
+    const ticket = db.prepare('SELECT number FROM tickets WHERE id = ?').get(ticketId);
+    notify(subscribers.map((s) => s.user_id), ticketId, 'ticket_activity',
+      `Update: ${ticket ? ticket.number : ticketId}`,
+      `${actor ? actor.name : 'System'}: ${text}`);
+  }
 }
 
 function notify(userIds, ticketId, type, title, body) {
@@ -165,8 +176,14 @@ function ticketPublic(row, { withActivity = false } = {}) {
     assignees: assigneesOf(row.id),
   };
   if (withActivity) {
-    t.activity = db.prepare('SELECT * FROM ticket_activity WHERE ticket_id = ? ORDER BY id').all(row.id)
-      .map((a) => ({ id: a.id, actorId: a.actor_id, actor: a.actor_name, type: a.type, text: a.text, message: a.message, ts: a.created_at }));
+    t.activity = db.prepare(
+      `SELECT ta.*, u.role AS actor_role
+       FROM ticket_activity ta LEFT JOIN users u ON u.id = ta.actor_id
+       WHERE ta.ticket_id = ? ORDER BY ta.id`
+    ).all(row.id).map((a) => ({
+      id: a.id, actorId: a.actor_id, actor: a.actor_name, role: a.actor_role || 'system',
+      type: a.type, text: a.text, message: a.message, ts: a.created_at,
+    }));
   }
   return t;
 }
@@ -834,7 +851,29 @@ app.get('/api/tickets/:id', requireAuth, (req, res) => {
   const row = getTicketRow(Number(req.params.id));
   if (!row) return res.status(404).json({ error: 'Ticket not found' });
   if (!canSeeTicket(req.user, row)) return res.status(403).json({ error: 'No access to this ticket' });
-  res.json(ticketPublic(row, { withActivity: true }));
+  const ticket = ticketPublic(row, { withActivity: true });
+  ticket.subscribed = Boolean(
+    db.prepare('SELECT 1 FROM ticket_subscriptions WHERE ticket_id = ? AND user_id = ?').get(row.id, req.user.id)
+  );
+  ticket.subscriberCount = db.prepare('SELECT COUNT(*) AS c FROM ticket_subscriptions WHERE ticket_id = ?').get(row.id).c;
+  res.json(ticket);
+});
+
+app.post('/api/tickets/:id/subscribe', requireAuth, (req, res) => {
+  const row = getTicketRow(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canSeeTicket(req.user, row)) return res.status(403).json({ error: 'No access to this ticket' });
+  db.prepare('INSERT OR IGNORE INTO ticket_subscriptions (ticket_id, user_id, created_at) VALUES (?, ?, ?)')
+    .run(row.id, req.user.id, now());
+  res.json({ subscribed: true });
+});
+
+app.delete('/api/tickets/:id/subscribe', requireAuth, (req, res) => {
+  const row = getTicketRow(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canSeeTicket(req.user, row)) return res.status(403).json({ error: 'No access to this ticket' });
+  db.prepare('DELETE FROM ticket_subscriptions WHERE ticket_id = ? AND user_id = ?').run(row.id, req.user.id);
+  res.json({ subscribed: false });
 });
 
 function validateAssignees(actor, dcId, userIds) {

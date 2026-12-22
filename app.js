@@ -765,29 +765,130 @@ function renderTicketTable() {
   sel.value = current;
 }
 
+let ticketPollTimer = null;
+
 async function selectTicket(id) {
   try {
     S.ticket = await api('GET', `/api/tickets/${id}`);
-    renderTicketTable();
-    renderDetail();
+    S.view = 'ticket';
+    $$('.view').forEach((el) => el.classList.add('hidden'));
+    $('#view-ticket').classList.remove('hidden');
+    renderNav();
+    renderTicketView();
+    startTicketPoll();
   } catch (ex) {
     toast(ex.message);
   }
 }
 
-function renderDetail() {
-  const panel = $('#detailPanel');
+function stopTicketPoll() {
+  if (ticketPollTimer) { clearInterval(ticketPollTimer); ticketPollTimer = null; }
+}
+
+// Keeps the open ticket fresh: new replies and status changes appear without a
+// manual page refresh. The composer text is preserved across re-renders.
+function startTicketPoll() {
+  stopTicketPoll();
+  ticketPollTimer = setInterval(async () => {
+    if (S.view !== 'ticket' || !S.ticket) return;
+    try {
+      const fresh = await api('GET', `/api/tickets/${S.ticket.id}`);
+      const changed =
+        (fresh.activity || []).length !== (S.ticket.activity || []).length ||
+        fresh.status !== S.ticket.status ||
+        fresh.severity !== S.ticket.severity ||
+        (fresh.assignees || []).length !== (S.ticket.assignees || []).length ||
+        fresh.subscribed !== S.ticket.subscribed;
+      if (changed) { S.ticket = fresh; renderTicketView(); }
+    } catch (_) { /* keep the current view on transient errors */ }
+  }, 10000);
+}
+
+const roleLabel = (role) => ROLE_LABELS[role] || (role === 'system' ? 'System' : role || 'System');
+
+function renderTicketView() {
   const t = S.ticket;
-  if (!t) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
-  panel.classList.remove('hidden');
+  if (!t) return;
+  const composerValue = $('#replyText') ? $('#replyText').value : '';
 
+  $('#tvTitle').textContent = t.title;
+  $('#tvMeta').innerHTML = `Ticket <span class="tid">${esc(t.number)}</span> · created ${esc(timeAgo(t.createdAt))} · updated ${esc(timeAgo(t.updatedAt))}`;
+  $('#tvBadges').innerHTML = `
+    <span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span>
+    <span class="status ${statusClass(t.status)}">${esc(t.status)}</span>
+    ${t.aivaAlarmId ? `<span class="aiva-ref">${esc(t.aivaAlarmId)}</span>` : ''}`;
+
+  renderTicketDetails(t);
+  renderConversation(t);
+  renderTicketSide(t);
+
+  const canReply = Boolean(S.permissions.canComment || S.permissions.canModifyTickets);
+  $('#composer').classList.toggle('hidden', !canReply);
+  $('#composerBlocked').classList.toggle('hidden', canReply);
+  if (canReply) {
+    $('#replyText').value = composerValue;
+    $('#composerHint').textContent = `Replying as ${S.user.name} · ${roleLabel(S.user.role)}`;
+  }
+}
+
+function renderTicketDetails(t) {
   const sla = slaInfo(t);
-  const policy = (S.settings.sla || {})[t.severity] || { response: 120, resolve: 1440 };
-  const pct = sla.pct ?? (sla.total ? Math.min(100, (sla.elapsed / sla.total) * 100) : 0);
-  const barClass = sla.overdue ? 'late' : pct > 75 ? 'warn' : '';
+  const canModify = S.permissions.canModifyTickets;
+  const assignees = t.assignees || [];
+  $('#tvDetails').innerHTML = `
+    <dl class="td-grid">
+      <div><dt>Ticket number</dt><dd class="mono">${esc(t.number)}</dd></div>
+      <div><dt>Status</dt><dd><span class="status ${statusClass(t.status)}">${esc(t.status)}</span></dd></div>
+      <div><dt>Priority</dt><dd><span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span></dd></div>
+      <div><dt>Created by</dt><dd>${esc(t.createdByName || '–')}</dd></div>
+      <div><dt>Assigned technician</dt><dd>${assignees.length ? assignees.map((a) => esc(a.name)).join(', ') : '<span class="muted">Unassigned</span>'}</dd></div>
+      <div><dt>Created</dt><dd>${esc(fmtDateTime(t.createdAt))}</dd></div>
+      <div><dt>Data centre</dt><dd>${esc(t.dataCentreName || '–')}${t.location ? ` · ${esc(t.location)}` : ''}</dd></div>
+      <div><dt>SLA</dt><dd class="${sla.cls}">${esc(sla.text)} <small>${esc(sla.label)}</small></dd></div>
+      <div><dt>System</dt><dd>${esc(t.system)} · ${esc(t.category)}</dd></div>
+      <div><dt>Source</dt><dd>${esc(t.source)} · ${esc(t.team)}</dd></div>
+      ${t.impact ? `<div class="wide"><dt>Impacted services</dt><dd>${esc(t.impact)}</dd></div>` : ''}
+    </dl>
+    <div class="td-desc">${esc(t.description)}</div>
+    ${canModify ? `
+      <div class="td-resolution">
+        <h3>Resolution details</h3>
+        <textarea id="resolutionNotes" rows="3" placeholder="Root cause, fix applied, verification…">${esc(t.resolutionNotes || '')}</textarea>
+        <button class="btn small" data-action="save-resolution" type="button">Save resolution details</button>
+      </div>`
+      : t.resolutionNotes ? `<div class="td-resolution"><h3>Resolution details</h3><div class="desc-block">${esc(t.resolutionNotes)}</div></div>` : ''}
+  `;
+}
 
-  const canModify = Boolean(S.permissions.canModifyTickets);
-  const canAssign = Boolean(S.permissions.isAdmin || S.permissions.isOperator);
+function renderConversation(t) {
+  const meId = S.user.id;
+  const entries = t.activity || [];
+  $('#conversation').innerHTML = entries.length
+    ? entries.map((a) => {
+      if (a.type === 'note') {
+        const mine = a.actorId === meId;
+        return `
+          <div class="msg ${mine ? 'right' : 'left'}" data-msg-id="${a.id}">
+            <span class="user-avatar" aria-hidden="true">${esc(initials(a.actor))}</span>
+            <div class="msg-body">
+              <div class="msg-head">
+                <strong>${esc(a.actor)}</strong>
+                <span class="chip chip-role-${esc(a.role)}">${esc(roleLabel(a.role))}</span>
+                <span class="msg-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
+              </div>
+              <div class="msg-bubble">${esc(a.text)}</div>
+            </div>
+          </div>`;
+      }
+      return `<div class="sys-line"><span>${esc(a.text)}</span><time title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</time></div>`;
+    }).join('')
+    : '<p class="muted">No messages yet. Start the conversation below.</p>';
+}
+
+function renderTicketSide(t) {
+  const canModify = S.permissions.canModifyTickets;
+  const canAssign = S.permissions.isAdmin || S.permissions.isOperator;
+  const assignees = t.assignees || [];
   const allowedStatuses = canModify
     ? canAssign
       ? STATUSES
@@ -797,96 +898,73 @@ function renderDetail() {
       })
     : [];
   const statusOptions = allowedStatuses.map((s) => `<option ${s === t.status ? 'selected' : ''}>${s}</option>`).join('');
-  const assignees = t.assignees || [];
-  const ageMs = (t.resolvedAt ? new Date(t.resolvedAt) : new Date()) - new Date(t.createdAt);
+  const recent = (t.activity || []).slice(-6).reverse();
 
-  const timeline = (t.activity || []).slice().reverse().map((a) => `
-    <li class="${esc(a.type)}">
-      <span class="tl-actor">${esc(a.actor)}</span>
-      <span class="tl-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
-      <span class="tl-text">${esc(a.text)}</span>
-      ${a.message ? `<span class="tl-msg">${esc(a.message)}</span>` : ''}
-    </li>`).join('');
+  $('#tvSide').innerHTML = `
+    <div class="side-group">
+      <h3>Owner / creator</h3>
+      <div class="side-value">${esc(t.createdByName || '–')}</div>
+    </div>
 
-  panel.innerHTML = `
-    <div class="detail-head">
-      <div class="detail-idbox">
-        <span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span>
-        <span class="tid">${esc(t.number)}</span>
-        <span class="status ${statusClass(t.status)}">${esc(t.status)}</span>
+    <div class="side-group">
+      <h3>State</h3>
+      ${canModify
+        ? `<select data-field="status" aria-label="Change status">${statusOptions}</select>`
+        : `<div class="side-value"><span class="status ${statusClass(t.status)}">${esc(t.status)}</span></div>`}
+    </div>
+
+    <div class="side-group">
+      <h3>Priority</h3>
+      ${canAssign
+        ? `<select data-field="severity" aria-label="Change priority">${['P1', 'P2', 'P3', 'P4'].map((s) => `<option ${s === t.severity ? 'selected' : ''}>${s}</option>`).join('')}</select>`
+        : `<div class="side-value"><span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span></div>`}
+    </div>
+
+    <div class="side-group">
+      <h3>Assigned technicians</h3>
+      <div class="assignee-chips">
+        ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" data-remove-assignee="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button>` : ''}</span>`).join('')}
+        ${assignees.length ? '' : '<span class="small-note">No technician assigned.</span>'}
       </div>
-      <button class="icon-btn" data-action="close-detail" aria-label="Close details" type="button">×</button>
+      ${canAssign ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>` : ''}
     </div>
 
-    <h2>${esc(t.title)}</h2>
-    <div class="detail-site">${esc(t.dataCentreName || '')}${t.location ? ` · ${esc(t.location)}` : ''}</div>
-    ${t.aivaAlarmId ? `<div class="aiva-ref" title="Linked AIVA alarm">${esc(t.aivaAlarmId)}</div>` : ''}
-
-    ${canModify ? `
-    <div class="detail-controls" style="margin-top:12px">
-      <div class="row">
-        <select data-field="status" aria-label="Change status">${statusOptions}</select>
-        <select data-field="severity" aria-label="Change priority" ${canAssign ? '' : 'disabled'}>
-          ${['P1', 'P2', 'P3', 'P4'].map((s) => `<option ${s === t.severity ? 'selected' : ''}>${s}</option>`).join('')}
-        </select>
+    <div class="side-group">
+      <h3>Tags</h3>
+      <div class="check-grid">
+        ${t.dataCentreCode ? `<span class="chip">${esc(t.dataCentreCode)}</span>` : ''}
+        <span class="chip">${esc(t.category)}</span>
+        <span class="chip">${esc(t.team)}</span>
       </div>
-      <button class="btn primary" data-action="notify" type="button">Notify team</button>
-    </div>` : ''}
-
-    <div class="assignee-chips">
-      ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" data-remove-assignee="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button>` : ''}</span>`).join('')}
-      ${assignees.length ? '' : '<span class="small-note">No technician assigned.</span>'}
-    </div>
-    ${canAssign
-      ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>`
-      : ''}
-
-    <div class="sla-card">
-      <div class="sla-card-row">
-        <span>${esc(sla.label)}</span>
-        <strong class="${sla.cls}">${esc(sla.text)}</strong>
-      </div>
-      ${sla.due ? `
-        <div class="sla-bar"><span class="${barClass}" style="width:${pct.toFixed(0)}%"></span></div>
-        <div class="sla-card-row">
-          <span>Target · ${esc(t.severity)} response ${fmtPolicy(policy.response)} / resolve ${fmtPolicy(policy.resolve)}</span>
-          <span>Due ${esc(fmtDateTime(new Date(sla.due).toISOString()))}</span>
-        </div>` : ''}
     </div>
 
-    <dl class="meta-grid">
-      <div><dt>System</dt><dd>${esc(t.system)}</dd></div>
-      <div><dt>Category</dt><dd>${esc(t.category)}</dd></div>
-      <div><dt>Source</dt><dd>${esc(t.source)}</dd></div>
-      <div><dt>Team</dt><dd>${esc(t.team)}</dd></div>
-      <div><dt>Created by</dt><dd>${esc(t.createdByName || '–')}</dd></div>
-      <div><dt>Assignees</dt><dd>${assignees.length ? assignees.map((a) => esc(a.name)).join(', ') : 'Unassigned'}</dd></div>
-      <div><dt>Detected</dt><dd>${esc(fmtDateTime(t.detectedAt || t.createdAt))}</dd></div>
-      <div><dt>${t.resolvedAt ? 'Time to resolve' : 'Ticket age'}</dt><dd>${esc(fmtDur(ageMs))}</dd></div>
-      ${t.impact ? `<div style="grid-column:1/-1"><dt>Impacted services</dt><dd>${esc(t.impact)}</dd></div>` : ''}
-    </dl>
-
-    <div class="desc-block">${esc(t.description)}</div>
-
-    ${canModify ? `
-    <h3>Resolution details</h3>
-    <div class="note-box">
-      <textarea id="resolutionNotes" placeholder="Root cause, fix applied, verification…">${esc(t.resolutionNotes || '')}</textarea>
-      <button class="btn small" data-action="save-resolution" type="button">Save resolution details</button>
-    </div>` : (t.resolutionNotes ? `<h3>Resolution details</h3><div class="desc-block">${esc(t.resolutionNotes)}</div>` : '')}
-
-    <h3>Add note</h3>
-    <div class="note-box">
-      <textarea id="noteText" placeholder="Progress update, checks performed, vendor reference…"></textarea>
-      <button class="btn small" data-action="add-note" type="button">Add note</button>
+    <div class="side-group">
+      <h3>Related</h3>
+      ${t.aivaAlarmId ? `<div class="aiva-ref">${esc(t.aivaAlarmId)}</div>` : '<span class="small-note">No linked AIVA alarm.</span>'}
     </div>
 
-    <h3>Activity</h3>
-    <ul class="timeline">${timeline || '<li>No activity yet.</li>'}</ul>
+    <div class="side-group">
+      <h3>Notifications</h3>
+      <button class="btn small ${t.subscribed ? 'ghost' : 'primary'}" data-action="toggle-subscribe" type="button">
+        ${t.subscribed ? 'Unsubscribe' : 'Subscribe'}
+      </button>
+      <span class="small-note">${t.subscriberCount || 0} subscriber(s)</span>
+
+      <h4 class="live-activity-title">Live activity</h4>
+      <ul class="live-activity">
+        ${recent.map((a) => `
+          <li>
+            <span class="la-dot ${esc(a.type)}" aria-hidden="true"></span>
+            <span class="la-text"><strong>${esc(a.actor)}</strong> ${esc(a.text)}</span>
+            <span class="la-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
+          </li>`).join('') || '<li class="muted">No activity yet.</li>'}
+      </ul>
+    </div>
+
+    ${canModify ? `<div class="side-group"><button class="btn ghost" data-action="notify" type="button">Notify team</button></div>` : ''}
   `;
 
-  // fill "add technician" options for the ticket's data centre
-  if ($('#addAssigneeSelect')) {
+  if (canAssign && $('#addAssigneeSelect')) {
     api('GET', `/api/users/technicians?dataCentreId=${encodeURIComponent(t.dataCentreId)}`)
       .then((techs) => {
         const sel = $('#addAssigneeSelect');
@@ -895,7 +973,35 @@ function renderDetail() {
         sel.innerHTML = '<option value="">Add technician…</option>' +
           techs.filter((tech) => !assigned.has(tech.id))
             .map((tech) => `<option value="${esc(tech.id)}">${esc(tech.name)} · ${esc(availLabel(tech.availability))} · ${tech.activeTickets} active</option>`).join('');
-      }).catch(() => { /* engineers without access see nothing */ });
+      }).catch(() => { /* no access - nothing to list */ });
+  }
+}
+
+async function sendReply() {
+  if (!S.ticket) return;
+  const text = $('#replyText').value.trim();
+  if (!text) return toast('Write a reply first');
+  try {
+    S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
+    renderTicketView();
+    $('#replyText').value = '';
+    toast('Reply sent');
+  } catch (ex) {
+    toast(ex.message);
+  }
+}
+
+async function toggleSubscribe() {
+  const t = S.ticket;
+  if (!t) return;
+  try {
+    if (t.subscribed) await api('DELETE', `/api/tickets/${t.id}/subscribe`);
+    else await api('POST', `/api/tickets/${t.id}/subscribe`, {});
+    S.ticket = await api('GET', `/api/tickets/${t.id}`);
+    renderTicketView();
+    toast(S.ticket.subscribed ? 'Subscribed - you will get updates on this ticket' : 'Unsubscribed');
+  } catch (ex) {
+    toast(ex.message);
   }
 }
 
@@ -903,7 +1009,7 @@ async function patchTicket(payload) {
   if (!S.ticket) return;
   try {
     S.ticket = await api('PATCH', `/api/tickets/${S.ticket.id}`, payload);
-    renderDetail();
+    renderTicketView();
     await loadTickets();
     toast(`${S.ticket.number} updated`);
   } catch (ex) {
@@ -1645,11 +1751,13 @@ async function submitNewTicket(event) {
     resetNewForm();
     closeModal('modalNew');
     await loadTickets();
-    S.ticket = ticket;
-    renderTicketTable();
-    renderDetail();
-    if (notifyOnCreate) openNotify(ticket.id);
-    else toast(`Ticket ${ticket.number} created`);
+    if (notifyOnCreate) {
+      S.ticket = ticket;
+      renderTicketTable();
+      openNotify(ticket.id);
+    } else {
+      toast(`Ticket ${ticket.number} created`);
+    }
   } catch (ex) {
     toast(ex.message);
   }
@@ -1701,7 +1809,7 @@ async function sendNotify() {
     toast(`Notification recorded for ${t.team} via ${channels.join(', ')}`);
     if (S.ticket && S.ticket.id === t.id) {
       S.ticket = await api('GET', `/api/tickets/${t.id}`);
-      renderDetail();
+      renderTicketView();
     }
   } catch (ex) { toast(ex.message); }
 }
@@ -1782,33 +1890,26 @@ function initEvents() {
     if (row) selectTicket(Number(row.dataset.id));
   });
 
-  $('#detailPanel').addEventListener('click', async (e) => {
+  // Ticket page: conversation, composer, side panel
+  $('#btnBackToQueue').addEventListener('click', () => { stopTicketPoll(); navigate('tickets'); });
+  $('#btnSendReply').addEventListener('click', sendReply);
+  $('#replyText').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendReply(); }
+  });
+
+  $('#view-ticket').addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action], [data-remove-assignee]');
-    if (!btn) return;
+    if (!btn || !S.ticket) return;
     if (btn.dataset.removeAssignee) {
       const ids = (S.ticket.assignees || []).map((a) => a.id).filter((id) => id !== btn.dataset.removeAssignee);
       return patchTicket({ assigneeIds: ids });
     }
-    if (btn.dataset.action === 'close-detail') {
-      S.ticket = null;
-      renderTicketTable();
-      renderDetail();
-    } else if (btn.dataset.action === 'notify') {
-      openNotify(S.ticket.id);
-    } else if (btn.dataset.action === 'add-note') {
-      const text = $('#noteText').value.trim();
-      if (!text) return toast('Write a note first');
-      try {
-        S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
-        renderDetail();
-        toast('Note added');
-      } catch (ex) { toast(ex.message); }
-    } else if (btn.dataset.action === 'save-resolution') {
-      patchTicket({ resolutionNotes: $('#resolutionNotes').value.trim() });
-    }
+    if (btn.dataset.action === 'notify') openNotify(S.ticket.id);
+    else if (btn.dataset.action === 'save-resolution') patchTicket({ resolutionNotes: $('#resolutionNotes').value.trim() });
+    else if (btn.dataset.action === 'toggle-subscribe') toggleSubscribe();
   });
 
-  $('#detailPanel').addEventListener('change', (e) => {
+  $('#view-ticket').addEventListener('change', (e) => {
     const el = e.target.closest('[data-field]');
     if (!el || !S.ticket) return;
     if (el.dataset.field === 'status') patchTicket({ status: el.value });
