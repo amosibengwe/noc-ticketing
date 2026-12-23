@@ -314,7 +314,7 @@ function syncIncomingNotifications(data, showPopups) {
 function startReplyNotifications() {
   if (S.notificationEventSource) S.notificationEventSource.close();
   api('GET', '/api/notifications').then((data) => {
-    syncIncomingNotifications(data, false);
+    syncIncomingNotifications(data, true);
   }).catch(() => {});
 
   const events = new EventSource('/api/notifications/stream', { withCredentials: true });
@@ -735,7 +735,7 @@ function startPolling() {
       syncIncomingNotifications(n, true);
       if (S.view === 'alarms') await loadAlarms({ silent: true });
     } catch (_) { /* keep polling quiet */ }
-  }, 10000);
+  }, 3000);
 }
 
 /* ============================================================
