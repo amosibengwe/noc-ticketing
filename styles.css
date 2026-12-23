@@ -1351,6 +1351,18 @@ button { cursor: pointer; }
 
 .alarm-guide { margin: 12px 0 16px; }
 .alarm-guide-body { padding: 2px 14px 14px; }
+.alarm-prompt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 4px 0 6px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-2);
+  border-radius: 10px;
+  background: rgba(20, 34, 57, 0.4);
+}
 .alarm-guide-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
