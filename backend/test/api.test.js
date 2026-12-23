@@ -502,8 +502,8 @@ async function main() {
       detail.json.activity.some((a) => a.role === 'technician'));
     await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'Ping from the engineer' }, eng);
     const subscriberNotifs = await api('GET', '/api/notifications', undefined, techCookie);
-    check('subscriber receives an update notification',
-      subscriberNotifs.json.items.some((n) => n.type === 'ticket_activity'));
+    check('subscriber receives the plain reply as a direct unread reply notification',
+      subscriberNotifs.json.items.some((n) => n.type === 'reply' && !n.readAt));
 
     const targetMessage = detail.json.activity.find((a) => a.type === 'note' || a.type === 'attachment');
     const directReply = await api('POST', `/api/tickets/${ticket1Id}/notes`, {

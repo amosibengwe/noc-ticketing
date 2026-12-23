@@ -197,12 +197,22 @@ function addActivity(ticketId, actor, type, text, message, {
 
   const ticket = db.prepare('SELECT number, title FROM tickets WHERE id = ?').get(ticketId);
   if (replyToActivityId || directReply) {
-    const recipientId = directReplyRecipient(ticketId, actor ? actor.id : null, replyToActivityId);
-    if (recipientId) {
-      const preview = String(message || text).trim().slice(0, 160);
-      notify([recipientId], ticketId, 'reply',
-        `${actor ? actor.name : 'System'} replied in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
-        `${preview}${preview.length === 160 ? '…' : ''}`, activityId, null, idempotencyKey);
+    const mentionedUsers = findMentionedUsers([text, message].filter(Boolean).join('\n'))
+      .filter((u) => !actor || u.id !== actor.id);
+    if (mentionedUsers.length) {
+      const excerpt = String(message || text).trim();
+      notify(mentionedUsers.map((u) => u.id), ticketId, 'mention',
+        `You were mentioned in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
+        `${actor ? actor.name : 'System'} mentioned you in ${ticket ? ticket.number : `ticket ${ticketId}`}: ${excerpt}`,
+        activityId, null, idempotencyKey);
+    } else {
+      const recipientId = directReplyRecipient(ticketId, actor ? actor.id : null, replyToActivityId);
+      if (recipientId) {
+        const preview = String(message || text).trim().slice(0, 160);
+        notify([recipientId], ticketId, 'reply',
+          `${actor ? actor.name : 'System'} replied in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
+          `${preview}${preview.length === 160 ? '…' : ''}`, activityId, null, idempotencyKey);
+      }
     }
   } else {
     // Live updates for subscribers and recognized mentions, but never for an explicit direct reply.
@@ -1337,7 +1347,7 @@ app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
   addActivity(t.id, req.user, 'note', text, null, {
     replyToActivityId,
     idempotencyKey,
-    directReply: Boolean(replyToActivityId),
+    directReply: true,
   });
   db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), t.id);
   res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
@@ -1392,7 +1402,7 @@ function saveTicketAttachments(ticket, user, files, req, res) {
       const activityId = addActivity(ticket.id, user, 'attachment', `Attached evidence: ${names.join(', ')}`, null, {
         replyToActivityId,
         idempotencyKey,
-        directReply: Boolean(req.body?.directReply) || Boolean(replyToActivityId),
+        directReply: true,
       });
       const insert = db.prepare(
         `INSERT INTO attachments (id, ticket_id, activity_id, filename, mime, size, stored_name, uploaded_by, created_at)
