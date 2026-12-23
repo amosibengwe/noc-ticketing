@@ -309,6 +309,7 @@ db.exec(`
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     ticket_id  INTEGER,
+    activity_id INTEGER,
     type       TEXT NOT NULL,
     title      TEXT NOT NULL,
     body       TEXT,
@@ -520,6 +521,18 @@ function migrateTicketStates() {
 }
 
 migrateTicketStates();
+
+// v3.4 - link notifications to the activity that triggered them. The additive
+// column preserves existing notifications; the partial unique index prevents
+// duplicate delivery to a user for one activity event.
+function migrateNotificationActivity() {
+  const cols = db.prepare('PRAGMA table_info(notifications)').all().map((c) => c.name);
+  if (!cols.includes('activity_id')) db.exec('ALTER TABLE notifications ADD COLUMN activity_id INTEGER');
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_activity_recipient
+           ON notifications(user_id, activity_id) WHERE activity_id IS NOT NULL`);
+}
+
+migrateNotificationActivity();
 
 /* ---------- seeding ---------- */
 

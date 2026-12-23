@@ -37,17 +37,6 @@ const SYSTEMS = [
   'ESXi-Cluster-A', 'Storage-Array-2', 'Environmental-Sensor-7',
 ];
 
-const CATEGORY_TEAM = {
-  Power: 'Facilities & Power',
-  Cooling: 'Facilities & Power',
-  Environmental: 'Data Centre Operations',
-  Network: 'Network Engineering',
-  Server: 'Server & Storage',
-  Storage: 'Server & Storage',
-  Security: 'NOC Team',
-  Other: 'NOC Team',
-};
-
 /* ---------- App state ---------- */
 
 const S = {
@@ -62,14 +51,20 @@ const S = {
   alarmDcId: '',
   alarmSelection: new Set(),
   pendingFiles: [],
+  newTicketFiles: [],
+  newTicketPreviewUrls: [],
+  newTicketCreatedId: null,
+  cameraTarget: 'reply',
   aiva: null,
   settings: { sla: {}, org: {} },
   dashboard: null,
   audit: [],
   notifications: { unread: 0, items: [] },
-  filters: { search: '', status: '', severity: '', site: '', assignee: '' },
+  filters: { search: '', status: '', severity: '', site: '', assignee: '', resolved: '', excludeClosed: '', unassigned: '' },
   sort: { key: 'created', dir: 'desc' },
-  userFilters: { search: '', role: '', dc: '', status: '', page: 1, pageSize: 8 },
+  userFilters: { search: '', role: '', dc: '', status: '', availability: '', page: 1, pageSize: 8 },
+  auditFilters: { search: '', entity: '' },
+  alarmAllDataCentres: false,
   view: 'dashboard',
   pollTimer: null,
   modalTechs: [],
@@ -143,6 +138,7 @@ function debounce(fn, ms = 250) {
 }
 
 const SEV_CLASS = { P1: 'sev-p1', P2: 'sev-p2', P3: 'sev-p3', P4: 'sev-p4' };
+const SEV_LABEL = { P1: 'Critical', P2: 'Urgent', P3: 'Warning', P4: 'Event' };
 const STATUS_CLASS = {
   Open: 'st-open',
   'Pending close': 'st-pending-close',
@@ -150,6 +146,7 @@ const STATUS_CLASS = {
   Closed: 'st-closed',
 };
 const sevClass = (s) => SEV_CLASS[s] || 'sev-p3';
+const sevLabel = (s) => SEV_LABEL[s] || 'Warning';
 const statusClass = (s) => STATUS_CLASS[s] || 'st-new';
 
 /* ---------- SLA (computed client-side from the server SLA policy) ---------- */
@@ -215,6 +212,21 @@ async function api(method, path, body) {
   try { data = await res.json(); } catch (_) { /* no body */ }
 
   if (res.status === 401 && !path.startsWith('/api/auth/login')) {
+    showAuth();
+    throw new ApiError(401, 'Your session expired. Sign in again.');
+  }
+  if (!res.ok) throw new ApiError(res.status, (data && data.error) || `Request failed (${res.status})`);
+  return data;
+}
+
+async function apiMultipart(path, formData) {
+  const res = await fetch(path, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'X-Requested-With': 'noc-desk' }, body: formData,
+  });
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* no body */ }
+  if (res.status === 401) {
     showAuth();
     throw new ApiError(401, 'Your session expired. Sign in again.');
   }
@@ -394,8 +406,10 @@ async function enterApp(me) {
   $('#btnNewTicket').classList.toggle('hidden', !S.permissions.canCreateTickets);
   $('#btnImport').classList.toggle('hidden', !S.permissions.isAdmin);
 
+  applyTheme(document.documentElement.dataset.theme || 'dark');
   await Promise.all([loadSettings(), loadUsersIfAllowed()]);
-  await navigate('dashboard');
+  if (!location.hash) history.replaceState({ view: 'dashboard' }, '', routeHash('dashboard'));
+  await renderRouteFromLocation();
   startPolling();
 }
 
@@ -409,8 +423,23 @@ async function logout() {
 
 /* ---------- Shell rendering ---------- */
 
+function applyTheme(theme) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('noc-desk-theme', next); } catch (_) { /* storage may be disabled */ }
+  const icon = $('#themeIcon');
+  const toggle = $('#btnTheme');
+  if (icon) icon.textContent = next === 'light' ? '☀' : '☾';
+  if (toggle) {
+    const target = next === 'light' ? 'dark' : 'light';
+    toggle.title = `Switch to ${target} theme`;
+    toggle.setAttribute('aria-label', `Switch to ${target} theme`);
+  }
+}
+
 function renderTopbar() {
   const u = S.user;
+  applyTheme(document.documentElement.dataset.theme || 'dark');
   $('#userChip').innerHTML = `
     <span class="user-avatar" aria-hidden="true">${esc(initials(u.name))}</span>
     <span><strong>${esc(u.name)}</strong> · ${esc(ROLE_LABELS[u.role] || u.role)}</span>`;
@@ -456,7 +485,8 @@ function renderNav() {
   const nav = $('#sideNav');
   nav.innerHTML = NAV_ITEMS().map((item) => {
     if (item.section) return `<div class="nav-section">${esc(item.section)}</div>`;
-    return `<button type="button" class="nav-item ${S.view === item.view ? 'active' : ''}" data-view="${item.view}">
+    const active = S.view === item.view || (S.view === 'ticket' && item.view === 'tickets');
+    return `<button type="button" class="nav-item ${active ? 'active' : ''}" data-view="${item.view}">
       <span class="nav-icon" aria-hidden="true">${item.icon}</span>${esc(item.label)}
       ${item.badge ? `<span class="nav-badge">${item.badge}</span>` : ''}
     </button>`;
@@ -465,7 +495,92 @@ function renderNav() {
 
 /* ---------- Router ---------- */
 
-async function navigate(view) {
+const ROUTE_VIEWS = new Set(['dashboard', 'tickets', 'ticket', 'alarms', 'alarm-summary', 'users', 'technicians', 'my-data-centres', 'data-centres', 'audit', 'settings', 'notifications']);
+
+function routeFromLocation() {
+  const raw = location.hash.replace(/^#\/?/, '');
+  const [path, query = ''] = raw.split('?');
+  const parts = path.split('/').filter(Boolean);
+  const first = parts[0] || 'dashboard';
+  const view = ROUTE_VIEWS.has(first) ? first : 'dashboard';
+  return { view, id: view === 'ticket' ? Number(parts[1]) : null, params: new URLSearchParams(query) };
+}
+
+function routeHash(view, { id, params } = {}) {
+  const query = params && params.toString();
+  return `#/${view}${view === 'ticket' && id ? `/${encodeURIComponent(id)}` : ''}${query ? `?${query}` : ''}`;
+}
+
+function routeParamsFor(view) {
+  const params = new URLSearchParams();
+  if (view === 'tickets' || view === 'ticket') {
+    for (const [key, value] of Object.entries({ ...S.filters, sort: S.sort.key, dir: S.sort.dir })) {
+      if (value) params.set(key, value);
+    }
+  } else if (view === 'users') {
+    for (const [key, value] of Object.entries({ search: S.userFilters.search, role: S.userFilters.role, dc: S.userFilters.dc, status: S.userFilters.status, availability: S.userFilters.availability })) {
+      if (value) params.set(key, value);
+    }
+    if (S.userFilters.page > 1) params.set('page', S.userFilters.page);
+  } else if (view === 'audit') {
+    if (S.auditFilters.search) params.set('search', S.auditFilters.search);
+    if (S.auditFilters.entity) params.set('entity', S.auditFilters.entity);
+  } else if (view === 'alarms' && S.alarmAllDataCentres) {
+    params.set('all', '1');
+  } else if (view === 'alarms' && S.alarmDcId) {
+    params.set('dc', S.alarmDcId);
+  }
+  return params;
+}
+
+function applyRouteParams(route) {
+  if (route.view === 'tickets' || route.view === 'ticket') {
+    const p = route.params;
+    S.filters = {
+      search: p.get('search') || '', status: p.get('status') || '', severity: p.get('severity') || '',
+      site: p.get('site') || '', assignee: p.get('assignee') || '', resolved: p.get('resolved') || '',
+      excludeClosed: p.get('excludeClosed') || '', unassigned: p.get('unassigned') || '',
+    };
+    S.sort = { key: p.get('sort') || 'created', dir: p.get('dir') === 'asc' ? 'asc' : 'desc' };
+  } else if (route.view === 'users') {
+    const p = route.params;
+    S.userFilters = {
+      ...S.userFilters,
+      search: p.get('search') || '', role: p.get('role') || '', dc: p.get('dc') || '',
+      status: p.get('status') || '', availability: p.get('availability') || '',
+      page: Math.max(1, Number(p.get('page')) || 1),
+    };
+  } else if (route.view === 'audit') {
+    S.auditFilters = { search: route.params.get('search') || '', entity: route.params.get('entity') || '' };
+  } else if (route.view === 'alarms') {
+    S.alarmAllDataCentres = route.params.get('all') === '1';
+    S.alarmDcId = route.params.get('dc') || '';
+  }
+}
+
+function persistCurrentRoute() {
+  const route = routeFromLocation();
+  const id = route.view === 'ticket' ? route.id : null;
+  history.replaceState({ view: route.view }, '', routeHash(route.view, { id, params: routeParamsFor(route.view) }));
+}
+
+async function renderRouteFromLocation() {
+  if (!S.user) return;
+  const route = routeFromLocation();
+  applyRouteParams(route);
+  let view = route.view;
+  if (S.permissions.hasNoTicketAccess && ['tickets', 'ticket'].includes(view)) view = 'dashboard';
+  if (view === 'alarms' && !(S.permissions.isOperator || S.permissions.isAdmin)) view = 'dashboard';
+  if (view === 'alarm-summary' && !S.permissions.isManagement) view = 'dashboard';
+  if (view === 'users' && !S.permissions.canManageUsers) view = 'dashboard';
+  if (view === 'technicians' && !(S.permissions.isOperator || S.permissions.isAdmin)) view = 'dashboard';
+  if (view === 'my-data-centres' && !(S.permissions.isOperator || S.permissions.isAdmin)) view = 'dashboard';
+  if (view !== route.view) {
+    toast('You do not have access to that section');
+    history.replaceState({ view }, '', routeHash(view));
+  }
+
+  if (view !== 'ticket') stopTicketPoll();
   S.view = view;
   $$('.view').forEach((el) => el.classList.add('hidden'));
   const target = document.getElementById(`view-${view}`);
@@ -474,16 +589,39 @@ async function navigate(view) {
   try {
     if (view === 'dashboard') await renderDashboard();
     else if (view === 'tickets') await openTicketsView();
-    else if (view === 'alarms') await openAlarmsView();
+    else if (view === 'ticket') {
+      if (!route.id || !Number.isInteger(route.id)) throw new Error('Invalid ticket link');
+      S.ticket = await api('GET', `/api/tickets/${route.id}`);
+      renderTicketView();
+      startTicketPoll();
+    } else if (view === 'alarms') await openAlarmsView();
+    else if (view === 'alarm-summary') await renderAlarmSummaryView();
     else if (view === 'users') await renderUsersView();
+    else if (view === 'technicians') await renderTechniciansView();
+    else if (view === 'my-data-centres') await renderMyDataCentresView();
     else if (view === 'data-centres') await renderDcsView();
     else if (view === 'audit') await renderAuditView();
     else if (view === 'settings') await renderSettingsView();
     else if (view === 'notifications') await renderNotificationsView();
   } catch (ex) {
-    if (ex.status === 403) toast('You do not have access to that section');
-    else toast(ex.message);
+    if (ex.status === 403) {
+      toast('You do not have access to that section');
+      if (view !== 'dashboard') await navigate('dashboard', { replace: true });
+    } else toast(ex.message);
   }
+}
+
+async function navigate(view, options = {}) {
+  if (!ROUTE_VIEWS.has(view)) return;
+  if (options.ticketFilters) S.filters = { ...S.filters, ...options.ticketFilters };
+  if (options.userFilters) S.userFilters = { ...S.userFilters, ...options.userFilters };
+  if (options.allDataCentres !== undefined) S.alarmAllDataCentres = options.allDataCentres;
+  if (options.dataCentreId !== undefined) S.alarmDcId = options.dataCentreId;
+  const params = routeParamsFor(view);
+  const hash = routeHash(view, { id: options.id, params });
+  if (options.replace) history.replaceState({ view }, '', hash);
+  else history.pushState({ view }, '', hash);
+  await renderRouteFromLocation();
 }
 
 /* ---------- Polling (notifications + alarms) ---------- */
@@ -558,12 +696,15 @@ async function renderDashboard() {
           ? 'Your assigned tickets and status.'
           : 'Your data centres, alarms and tickets.';
 
-  const stat = (label, icon, value, hint, tone = '') => `
-    <article class="stat ${tone}">
+  const stat = (label, icon, value, hint, tone = '', action = null) => `
+    <article class="stat ${tone} ${action ? 'clickable' : ''}" ${action ? `role="button" tabindex="0" data-dashboard-action="${esc(JSON.stringify(action))}" aria-label="${esc(`${label}: ${value}. Open matching list`)}"` : ''}>
       <div class="stat-top"><span>${esc(label)}</span><span class="stat-icon" aria-hidden="true">${icon}</span></div>
       <div class="stat-value">${value}</div>
       <div class="stat-hint">${esc(hint)}</div>
     </article>`;
+  const allTicketFilters = { search: '', status: '', severity: '', site: '', assignee: '', resolved: '', excludeClosed: '', unassigned: '' };
+  const ticketsAction = (ticketFilters) => ({ view: 'tickets', ticketFilters: { ...allTicketFilters, ...ticketFilters } });
+  const usersAction = (userFilters) => ({ view: 'users', userFilters });
 
   let cards = '';
   let extras = '';
@@ -571,13 +712,13 @@ async function renderDashboard() {
   if (isAdmin) {
     const t = data.totals;
     cards = [
-      stat('Total tickets', '▤', t.tickets, `${t.open} open`),
-      stat('Open tickets', '▣', t.open, 'Across all data centres'),
-      stat('Critical P1/P2', '⚠', t.critical, t.critical ? 'High-severity active' : 'No high-severity active', t.critical ? 'warn' : 'ok'),
-      stat('Resolved tickets', '✓', t.resolved, 'Resolved or closed', 'ok'),
-      stat('Active NOC users', '☰', t.users, 'Active accounts'),
-      stat('Technicians online', '◉', `${t.techniciansOnline}/${t.techniciansTotal}`, 'Available for assignment'),
-      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Current monitoring alarms'),
+      stat('Total tickets', '▤', t.tickets, `${t.open} open`, '', ticketsAction(allTicketFilters)),
+      stat('Open tickets', '▣', t.open, 'Status: Open', '', ticketsAction({ status: 'Open' })),
+      stat('Critical / Urgent', '⚠', t.critical, t.critical ? 'High-severity active' : 'No high-severity active', t.critical ? 'warn' : 'ok', ticketsAction({ severity: 'P1,P2', excludeClosed: '1' })),
+      stat('Resolved tickets', '✓', t.resolved, 'Pending close or closed', 'ok', ticketsAction({ resolved: '1' })),
+      stat('Active NOC users', '☰', t.users, 'Active NOC accounts', '', usersAction({ search: '', role: 'noc', dc: '', status: 'Active', availability: '', page: 1 })),
+      stat('Technicians online', '◉', `${t.techniciansOnline}/${t.techniciansTotal}`, 'Available for assignment', '', usersAction({ search: '', role: 'technician', dc: '', status: 'Active', availability: 'ONSITE', page: 1 })),
+      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Current monitoring alarms', '', { view: 'alarms', allDataCentres: true }),
     ].join('');
 
     const slaPct = data.sla.compliancePct;
@@ -607,11 +748,11 @@ async function renderDashboard() {
   } else if (S.permissions.isManagement) {
     const t = data.totals;
     cards = [
-      stat('Total tickets', '▤', t.tickets, 'Read-only overview'),
-      stat('Open tickets', '▣', t.open, 'Across all data centres'),
-      stat('Critical P1/P2', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok'),
-      stat('Resolved', '✓', t.resolved, 'Resolved or closed', 'ok'),
-      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Live monitoring'),
+      stat('Total tickets', '▤', t.tickets, 'Read-only overview', '', ticketsAction(allTicketFilters)),
+      stat('Open tickets', '▣', t.open, 'Status: Open', '', ticketsAction({ status: 'Open' })),
+      stat('Critical / Urgent', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok', ticketsAction({ severity: 'P1,P2', excludeClosed: '1' })),
+      stat('Resolved', '✓', t.resolved, 'Pending close or closed', 'ok', ticketsAction({ resolved: '1' })),
+      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Per-site totals; alarm details restricted by role', '', { view: 'alarm-summary' }),
     ].join('');
     extras = `
       <div class="dash-grid">
@@ -634,12 +775,12 @@ async function renderDashboard() {
   } else if (S.permissions.isOperator) {
     const t = data.totals;
     cards = [
-      stat('My data centres', '◫', t.dataCentres, 'Authorised sites'),
-      stat('Open tickets', '▣', t.openTickets, 'In my data centres'),
-      stat('Awaiting assignment', '◷', t.unassigned, t.unassigned ? 'Needs a technician' : 'All assigned', t.unassigned ? 'warn' : 'ok'),
-      stat('Critical P1/P2', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok'),
-      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Live monitoring'),
-      stat('Technicians available', '◉', t.availableTechnicians, 'Marked ONSITE'),
+      stat('My data centres', '◫', t.dataCentres, 'Authorised sites', '', { view: 'my-data-centres' }),
+      stat('Open tickets', '▣', t.openTickets, 'Status: Open at my data centres', '', ticketsAction({ status: 'Open' })),
+      stat('Awaiting assignment', '◷', t.unassigned, t.unassigned ? 'Needs a technician' : 'All assigned', t.unassigned ? 'warn' : 'ok', ticketsAction({ status: 'Open', unassigned: '1' })),
+      stat('Critical / Urgent', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok', ticketsAction({ severity: 'P1,P2', excludeClosed: '1' })),
+      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Live monitoring', '', { view: 'alarms', allDataCentres: true }),
+      stat('Technicians available', '◉', t.availableTechnicians, 'Marked ONSITE', '', { view: 'technicians' }),
     ].join('');
 
     extras = `
@@ -666,12 +807,12 @@ async function renderDashboard() {
   } else {
     const t = data.totals;
     cards = [
-      stat('My tickets', '▤', t.assigned, 'Assigned to me'),
-      stat('Open', '◷', t.open, 'Needs work', t.open ? 'warn' : ''),
-      stat('Pending close', '◔', t.pendingClose, 'Awaiting closure'),
-      stat('Pending reminder', '◑', t.pendingReminder, 'Parked with a reminder'),
-      stat('Resolved', '✓', t.resolved, 'Resolved or closed', 'ok'),
-      stat('Critical', '⚠', t.critical, 'P1/P2 on my plate', t.critical ? 'warn' : ''),
+      stat('My tickets', '▤', t.assigned, 'Assigned to me', '', ticketsAction(allTicketFilters)),
+      stat('Open', '◷', t.open, 'Needs work', t.open ? 'warn' : '', ticketsAction({ status: 'Open' })),
+      stat('Pending close', '◔', t.pendingClose, 'Awaiting closure', '', ticketsAction({ status: 'Pending close' })),
+      stat('Pending reminder', '◑', t.pendingReminder, 'Parked with a reminder', '', ticketsAction({ status: 'Pending reminder' })),
+      stat('Resolved', '✓', t.resolved, 'Pending close or closed', 'ok', ticketsAction({ resolved: '1' })),
+      stat('Critical', '⚠', t.critical, 'Critical or Urgent assigned to me', t.critical ? 'warn' : '', ticketsAction({ severity: 'P1,P2', excludeClosed: '1' })),
     ].join('');
 
     extras = `
@@ -713,6 +854,10 @@ function activityFeed(rows) {
 
 async function openTicketsView() {
   populateDcSelects();
+  $('#searchInput').value = S.filters.search;
+  $('#filterStatus').value = S.filters.status;
+  $('#filterSeverity').value = S.filters.severity;
+  $('#filterSite').value = S.filters.site;
   await loadTickets();
 }
 
@@ -723,6 +868,9 @@ async function loadTickets() {
   if (S.filters.site) params.set('dataCentreId', S.filters.site);
   if (S.filters.assignee) params.set('assigneeId', S.filters.assignee);
   if (S.filters.search) params.set('search', S.filters.search);
+  if (S.filters.resolved) params.set('resolved', S.filters.resolved);
+  if (S.filters.excludeClosed) params.set('excludeClosed', S.filters.excludeClosed);
+  if (S.filters.unassigned) params.set('unassigned', S.filters.unassigned);
   S.tickets = await api('GET', `/api/tickets?${params}`);
   renderTicketTable();
 }
@@ -775,7 +923,7 @@ function renderTicketTable() {
           <span class="tid">${esc(t.number)}</span>
           <span class="tsub" title="${esc(fmtDateTime(t.createdAt))}">${esc(timeAgo(t.createdAt))}</span>
         </td>
-        <td><span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span></td>
+        <td><span class="sev ${sevClass(t.severity)}">${esc(sevLabel(t.severity))}</span></td>
         <td>
           <div class="t-title" title="${esc(t.title)}">${esc(t.title)}</div>
           <div class="t-system">${esc(t.system)} · ${esc(t.category)}</div>
@@ -814,17 +962,7 @@ function renderTicketTable() {
 let ticketPollTimer = null;
 
 async function selectTicket(id) {
-  try {
-    S.ticket = await api('GET', `/api/tickets/${id}`);
-    S.view = 'ticket';
-    $$('.view').forEach((el) => el.classList.add('hidden'));
-    $('#view-ticket').classList.remove('hidden');
-    renderNav();
-    renderTicketView();
-    startTicketPoll();
-  } catch (ex) {
-    toast(ex.message);
-  }
+  await navigate('ticket', { id });
 }
 
 function stopTicketPoll() {
@@ -860,7 +998,7 @@ function renderTicketView() {
   $('#tvTitle').textContent = t.title;
   $('#tvMeta').innerHTML = `Ticket <span class="tid">${esc(t.number)}</span> · created ${esc(timeAgo(t.createdAt))} · updated ${esc(timeAgo(t.updatedAt))}`;
   $('#tvBadges').innerHTML = `
-    <span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span>
+    <span class="sev ${sevClass(t.severity)}">${esc(sevLabel(t.severity))}</span>
     <span class="status ${statusClass(t.status)}">${esc(t.status)}</span>
     ${t.aivaAlarmId ? `<span class="aiva-ref">${esc(t.aivaAlarmId)}</span>` : ''}`;
 
@@ -885,13 +1023,12 @@ function renderTicketDetails(t) {
     <dl class="td-grid">
       <div><dt>Ticket number</dt><dd class="mono">${esc(t.number)}</dd></div>
       <div><dt>Status</dt><dd><span class="status ${statusClass(t.status)}">${esc(t.status)}</span></dd></div>
-      <div><dt>Priority</dt><dd><span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span></dd></div>
+      <div><dt>Severity</dt><dd><span class="sev ${sevClass(t.severity)}">${esc(sevLabel(t.severity))}</span></dd></div>
       <div><dt>Created by</dt><dd>${esc(t.createdByName || '–')}</dd></div>
       <div><dt>Assigned technician</dt><dd>${assignees.length ? assignees.map((a) => esc(a.name)).join(', ') : '<span class="muted">Unassigned</span>'}</dd></div>
       <div><dt>Created</dt><dd>${esc(fmtDateTime(t.createdAt))}</dd></div>
       <div><dt>Data centre</dt><dd>${esc(t.dataCentreName || '–')}${t.location ? ` · ${esc(t.location)}` : ''}</dd></div>
       <div><dt>SLA</dt><dd class="${sla.cls}">${esc(sla.text)} <small>${esc(sla.label)}</small></dd></div>
-      ${t.impact ? `<div class="wide"><dt>Impacted services</dt><dd>${esc(t.impact)}</dd></div>` : ''}
     </dl>
     <h3 class="fault-title">Fault details</h3>
     <div class="td-desc fault-details">${esc(t.description)}</div>
@@ -963,11 +1100,66 @@ function renderPendingFiles() {
     </span>`).join('');
 }
 
+const ALLOWED_FILE_MIMES = {
+  pdf: ['application/pdf'], doc: ['application/msword', 'application/octet-stream'],
+  docx: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/zip'],
+  xls: ['application/vnd.ms-excel', 'application/octet-stream'],
+  xlsx: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/zip'],
+  txt: ['text/plain'], jpg: ['image/jpeg'], jpeg: ['image/jpeg'], png: ['image/png'], webp: ['image/webp'], gif: ['image/gif'],
+};
+
+function renderNewTicketFiles() {
+  const box = $('#newTicketFiles');
+  if (!box) return;
+  S.newTicketPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+  S.newTicketPreviewUrls = [];
+  box.classList.toggle('hidden', S.newTicketFiles.length === 0);
+  $('#newTicketEvidencePanel')?.classList.toggle('hidden', S.newTicketFiles.length === 0);
+  box.innerHTML = S.newTicketFiles.map((file, i) => {
+    const ext = file.name.split('.').pop().toLowerCase();
+    const image = ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext);
+    const preview = image ? URL.createObjectURL(file) : '';
+    if (preview) S.newTicketPreviewUrls.push(preview);
+    return `<div class="evidence-file">
+      ${preview ? `<img class="evidence-thumb" src="${preview}" alt="Preview of ${esc(file.name)}" />` : '<span class="evidence-doc" aria-hidden="true">▤</span>'}
+      <span class="evidence-name" title="${esc(file.name)}"><strong>${esc(file.name)}</strong><small>${esc(ext.toUpperCase())} · ${fmtFileSize(file.size)}</small></span>
+      <button type="button" class="btn ghost small" data-remove-new-file="${i}" aria-label="Remove ${esc(file.name)}">Remove</button>
+    </div>`;
+  }).join('');
+}
+
+function addNewTicketFiles(files) {
+  const MAX_FILE = 10 * 1024 * 1024;
+  const MAX_TOTAL = 25 * 1024 * 1024;
+  for (const file of files) {
+    const ext = file.name.split('.').pop().toLowerCase();
+    if (!ALLOWED_FILE_MIMES[ext] || !ALLOWED_FILE_MIMES[ext].includes(file.type.toLowerCase())) {
+      toast(`${file.name}: file type or MIME type is not supported`);
+      continue;
+    }
+    if (file.size > MAX_FILE) { toast(`${file.name} is larger than 10 MB`); continue; }
+    if (S.newTicketFiles.length >= 5) { toast('You can attach up to 5 files'); break; }
+    if (S.newTicketFiles.reduce((sum, item) => sum + item.size, file.size) > MAX_TOTAL) {
+      toast('Combined upload size cannot exceed 25 MB');
+      continue;
+    }
+    S.newTicketFiles.push(file);
+  }
+  renderNewTicketFiles();
+}
+
+function lockNewTicketFields(locked) {
+  ['#fTitle', '#fSite', '#fSource', '#fDetectedAt', '#fReportedBy', '#fAssignee', '#fDescription']
+    .forEach((selector) => { const el = $(selector); if (el) el.disabled = locked; });
+  $$('input[name="severity"]', $('#formNew')).forEach((el) => { el.disabled = locked; });
+}
+
 /* ---------- camera capture ---------- */
 
 let cameraStream = null;
 
-async function openCamera() {
+async function openCamera(target = 'reply') {
+  S.cameraTarget = target;
   $('#attachMenu').classList.add('hidden');
   $('#cameraError').classList.add('hidden');
   $('#btnCapture').disabled = true;
@@ -1009,10 +1201,15 @@ function capturePhoto() {
     if (!blob) return toast('Could not capture the photo');
     if (blob.size > 10 * 1024 * 1024) return toast('The photo is larger than 10 MB');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    S.pendingFiles.push(new File([blob], `camera-${stamp}.png`, { type: 'image/png' }));
-    renderPendingFiles();
+    const photo = new File([blob], `camera-${stamp}.png`, { type: 'image/png' });
+    if (S.cameraTarget === 'new-ticket') {
+      addNewTicketFiles([photo]);
+    } else {
+      S.pendingFiles.push(photo);
+      renderPendingFiles();
+    }
     closeModal('modalCamera');
-    toast('Photo added to your reply');
+    toast(S.cameraTarget === 'new-ticket' ? 'Photo added as alert evidence' : 'Photo added to your reply');
   }, 'image/png');
 }
 
@@ -1056,8 +1253,8 @@ function renderTicketSide(t) {
     <div class="side-group">
       <h3>Priority</h3>
       ${canAssign
-        ? `<select data-field="severity" aria-label="Change priority">${['P1', 'P2', 'P3', 'P4'].map((s) => `<option ${s === t.severity ? 'selected' : ''}>${s}</option>`).join('')}</select>`
-        : `<div class="side-value"><span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span></div>`}
+        ? `<select data-field="severity" aria-label="Change severity">${['P1', 'P2', 'P3', 'P4'].map((s) => `<option value="${s}" ${s === t.severity ? 'selected' : ''}>${sevLabel(s)}</option>`).join('')}</select>`
+        : `<div class="side-value"><span class="sev ${sevClass(t.severity)}">${esc(sevLabel(t.severity))}</span></div>`}
     </div>
 
     <div class="side-group">
@@ -1102,7 +1299,7 @@ function renderTicketSide(t) {
       <h4 class="live-activity-title">Live activity</h4>
       <ul class="live-activity">
         ${recent.map((a) => `
-          <li>
+          <li data-activity-id="${a.id}">
             <span class="la-dot ${esc(a.type)}" aria-hidden="true"></span>
             <span class="la-text"><strong>${esc(a.actor)}</strong> ${esc(a.text)}</span>
             <span class="la-time" title="${esc(fmtDateTime(a.ts))}">${esc(timeAgo(a.ts))}</span>
@@ -1244,20 +1441,23 @@ Report: (1) connection status, (2) selected data centre, (3) critical/urgent cou
 
 async function openAlarmsView() {
   const sel = $('#alarmDcSelect');
-  sel.innerHTML = S.dcs.filter((dc) => dc.status === 'active')
+  const options = S.dcs.filter((dc) => dc.status === 'active')
     .map((dc) => `<option value="${esc(dc.id)}">${esc(dc.name)} (${esc(dc.code)})</option>`).join('');
-  if (!S.alarmDcId || !S.dcs.some((dc) => dc.id === S.alarmDcId)) S.alarmDcId = sel.value || '';
-  sel.value = S.alarmDcId;
+  sel.innerHTML = '<option value="">All accessible data centres</option>' + options;
+  if (!S.alarmAllDataCentres && (!S.alarmDcId || !S.dcs.some((dc) => dc.id === S.alarmDcId))) {
+    S.alarmDcId = S.dcs.find((dc) => dc.status === 'active')?.id || '';
+  }
+  sel.value = S.alarmAllDataCentres ? '' : S.alarmDcId;
   S.alarmSelection.clear();
   await loadAlarms();
   await loadAivaStatus();
 }
 
 async function loadAlarms({ silent = false } = {}) {
-  if (!S.alarmDcId) { S.alarms = []; renderAlarms(); return; }
   if (!silent) $('#alarmRows').innerHTML = '<tr><td colspan="8" class="muted">Loading alarms…</td></tr>';
   try {
-    S.alarms = await api('GET', `/api/alarms?dataCentreId=${encodeURIComponent(S.alarmDcId)}`);
+    const dcQuery = S.alarmDcId ? `?dataCentreId=${encodeURIComponent(S.alarmDcId)}` : '';
+    S.alarms = await api('GET', `/api/alarms${dcQuery}`);
     const ids = new Set(S.alarms.map((a) => a.id));
     for (const id of [...S.alarmSelection]) if (!ids.has(id)) S.alarmSelection.delete(id);
     renderAlarms();
@@ -1270,14 +1470,14 @@ async function loadAlarms({ silent = false } = {}) {
 }
 
 function renderAlarms() {
-  const PRIORITY_RANK = { Urgent: 0, Critical: 1, Warning: 2, Event: 3 };
+  const PRIORITY_RANK = { P1: 0, P2: 1, P3: 2, P4: 3 };
   const rows = [...S.alarms].sort((a, b) => {
-    const pa = PRIORITY_RANK[a.priority] ?? 9;
-    const pb = PRIORITY_RANK[b.priority] ?? 9;
+    const pa = PRIORITY_RANK[a.severity] ?? 9;
+    const pb = PRIORITY_RANK[b.severity] ?? 9;
     if (pa !== pb) return pa - pb;
     return new Date(b.triggeredAt) - new Date(a.triggeredAt);
   });
-  const criticalCount = rows.filter((a) => ['Urgent', 'Critical'].includes(a.priority)).length;
+  const criticalCount = rows.filter((a) => ['P1', 'P2'].includes(a.severity)).length;
 
   $('#alarmCount').textContent = `${rows.length} active alarm${rows.length === 1 ? '' : 's'}${criticalCount ? ` · ${criticalCount} critical/urgent` : ''}`;
   $('#alarmRows').innerHTML = rows.map((a) => {
@@ -1286,10 +1486,10 @@ function renderAlarms() {
     return `
       <tr data-alarm-id="${esc(a.id)}" class="${tracked ? 'tracked' : ''}">
         <td class="col-check"><input type="checkbox" class="alarm-check" ${tracked ? 'disabled' : ''} ${selected ? 'checked' : ''} aria-label="Select alarm"></td>
-        <td><span class="sev ${sevClass(a.severity)}">${esc(a.severity)}</span></td>
+        <td><span class="sev ${sevClass(a.severity)}">${esc(sevLabel(a.severity))}</span></td>
         <td>
           <div class="t-title">${esc(a.description)}</div>
-          <div class="alarm-desc">${esc(a.deviceName)} · ${esc(a.category || 'Other')} · ${esc(a.priority || '')}</div>
+          <div class="alarm-desc">${esc(a.deviceName)} · ${esc(a.category || 'Other')} · ${esc(sevLabel(a.severity))}</div>
         </td>
         <td class="dc-cell"><strong>${esc(a.dataCentreName || a.siteName || '–')}</strong>${esc(a.siteId || '')}</td>
         <td><span class="status ${a.isCleared ? 'st-closed' : 'st-new'}">${a.isCleared ? 'Cleared' : 'Active'}</span></td>
@@ -1364,7 +1564,7 @@ async function openAssignModal() {
 
   $('#assignAlarmList').innerHTML = alarms.map((a) => `
     <div class="assign-alarm">
-      <span class="sev ${sevClass(a.severity)}">${esc(a.severity)}</span>
+      <span class="sev ${sevClass(a.severity)}">${esc(sevLabel(a.severity))}</span>
       <div class="aa-main">
         <div class="aa-title">${esc(a.description)}</div>
         <div class="aa-meta">${esc(a.deviceName)} · first detected ${esc(fmtDateTime(a.triggeredAt))}</div>
@@ -1427,9 +1627,59 @@ async function confirmAssign() {
 
 async function renderUsersView() {
   populateDcSelects();
+  $('#userSearch').value = S.userFilters.search;
+  $('#userRoleFilter').value = S.userFilters.role;
+  $('#userDcFilter').value = S.userFilters.dc;
+  $('#userStatusFilter').value = S.userFilters.status;
+  $('#userAvailabilityFilter').value = S.userFilters.availability;
   S.users = await api('GET', '/api/users');
   renderUsersTable();
 }
+
+async function renderAlarmSummaryView() {
+  const data = await api('GET', '/api/dashboard');
+  const rows = data.ticketsByDc || [];
+  const total = rows.reduce((sum, dc) => sum + Number(dc.alarms || 0), 0);
+  $('#alarmSummaryCount').textContent = `${total} active alarm${total === 1 ? '' : 's'}`;
+  $('#alarmSummaryRows').innerHTML = rows.map((dc) => `
+    <article class="dash-card">
+      <div class="dash-card-head"><h2>${esc(dc.name)}</h2><span class="chip">${esc(dc.code)}</span></div>
+      <div class="dash-card-body"><strong>${dc.alarms} active alarm${dc.alarms === 1 ? '' : 's'}</strong></div>
+    </article>`).join('') || '<p class="muted">No data centres are available.</p>';
+}
+
+async function renderMyDataCentresView() {
+  await refreshDcs();
+  $('#myDataCentreCount').textContent = `${S.dcs.length} site${S.dcs.length === 1 ? '' : 's'}`;
+  $('#myDataCentres').innerHTML = S.dcs.map((dc) => `
+    <article class="dash-card">
+      <div class="dash-card-head"><h2>${esc(dc.name)}</h2><span class="chip">${esc(dc.code)}</span></div>
+      <div class="dash-card-body">
+        <p>${esc(dc.location || 'Location not set')}</p>
+        <p class="small-note">${dc.openTickets} open tickets · ${dc.activeAlarms} active alarms</p>
+      </div>
+    </article>`).join('') || '<p class="muted">No data centres are assigned to your account.</p>';
+}
+
+async function renderTechniciansView() {
+  const perDc = await Promise.all(S.dcs.map(async (dc) => {
+    const rows = await api('GET', `/api/users/technicians?dataCentreId=${encodeURIComponent(dc.id)}`);
+    return rows.filter((u) => u.active && isOnsite(u.availability)).map((u) => ({ ...u, dataCentreName: dc.name }));
+  }));
+  const technicians = [...new Map(perDc.flat().map((u) => [u.id, u])).values()]
+    .sort((a, b) => a.name.localeCompare(b.name));
+  $('#technicianCount').textContent = `${technicians.length} online`;
+  $('#technicianRows').innerHTML = technicians.map((u) => `
+    <tr>
+      <td><strong>${esc(u.name)}</strong></td>
+      <td>${esc(u.email)}</td>
+      <td>${esc(u.dataCentreName)}</td>
+      <td><span class="status-dot onsite">ONSITE</span></td>
+      <td>${u.activeTickets}</td>
+    </tr>`).join('') || '<tr><td colspan="5" class="muted" style="padding:20px">No technicians are currently onsite.</td></tr>';
+}
+
+const NOC_USER_ROLES = new Set(['admin', 'super_admin', 'noc_operator', 'technician', 'management']);
 
 function roleChip(role) {
   return `<span class="chip chip-role-${esc(role)}">${esc(ROLE_LABELS[role] || role)}</span>`;
@@ -1438,9 +1688,12 @@ function roleChip(role) {
 function renderUsersTable() {
   const f = S.userFilters;
   const rows = S.users.filter((u) => {
-    if (f.role && u.role !== f.role) return false;
+    if (f.role === 'noc' && (!NOC_USER_ROLES.has(u.role) || !u.active)) return false;
+    if (f.role && f.role !== 'noc' && u.role !== f.role) return false;
     if (f.dc && !u.dataCentreIds.includes(f.dc)) return false;
     if (f.status && u.accountStatus !== f.status) return false;
+    if (f.status === 'Active' && !u.active) return false;
+    if (f.availability && (u.role !== 'technician' || availLabel(u.availability) !== f.availability)) return false;
     if (f.search) {
       const q = f.search.toLowerCase();
       if (!`${u.name} ${u.email} ${u.username}`.toLowerCase().includes(q)) return false;
@@ -1703,9 +1956,11 @@ async function dcRowAction(dcId, action) {
    ============================================================ */
 
 async function renderAuditView() {
+  $('#auditSearch').value = S.auditFilters.search;
+  $('#auditEntityFilter').value = S.auditFilters.entity;
   const params = new URLSearchParams();
-  const q = $('#auditSearch').value.trim();
-  const entity = $('#auditEntityFilter').value;
+  const q = S.auditFilters.search.trim();
+  const entity = S.auditFilters.entity;
   if (q) params.set('action', q);
   if (entity) params.set('entity', entity);
   S.audit = await api('GET', `/api/audit?${params}`);
@@ -1777,7 +2032,7 @@ function renderSlaEditor() {
       <tbody>
         ${['P1', 'P2', 'P3', 'P4'].map((sev) => `
           <tr>
-            <td><span class="sev ${sevClass(sev)}">${sev}</span></td>
+            <td><span class="sev ${sevClass(sev)}">${sevLabel(sev)}</span></td>
             <td><input type="number" min="1" id="sla-${sev}-response" value="${sla[sev]?.response ?? ''}" /></td>
             <td><input type="number" min="1" id="sla-${sev}-resolve" value="${sla[sev]?.resolve ?? ''}" /></td>
           </tr>`).join('')}
@@ -1903,15 +2158,15 @@ function renderNotificationList() {
   const opened = items.filter((n) => n.readAt);
 
   const itemHtml = (n) => `
-    <div class="notification-item ${n.readAt ? 'opened' : 'unread'}" data-notif-id="${n.id}">
-      <span class="ni-icon" aria-hidden="true">${n.type === 'assignment' ? '◈' : n.type === 'notify' ? '✉' : n.type === 'reminder' ? '◷' : '●'}</span>
+    <div class="notification-item ${n.readAt ? 'opened' : 'unread'}" data-notif-id="${n.id}" role="button" tabindex="0">
+      <span class="ni-icon" aria-hidden="true">${n.type === 'assignment' ? '◈' : n.type === 'notify' ? '✉' : n.type === 'reminder' ? '◷' : ['mention', 'tag'].includes(n.type) ? '@' : '●'}</span>
       <div class="ni-main">
         <div class="ni-title">${esc(n.title)}
           <span class="notif-state ${n.readAt ? 'opened' : 'new'}">${n.readAt ? 'OPENED' : 'NEW'}</span>
         </div>
         <div class="ni-body">${esc(n.body || '')}</div>
       </div>
-      <span class="ni-time">${esc(timeAgo(n.ts))}</span>
+      <time class="ni-time" datetime="${esc(n.ts)}" title="${esc(fmtDateTime(n.ts))}">${esc(fmtDateTime(n.ts))}</time>
     </div>`;
 
   $('#notificationList').innerHTML = `
@@ -1949,12 +2204,21 @@ async function refreshFormAssignees() {
 }
 
 function resetNewForm() {
+  S.newTicketPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+  S.newTicketPreviewUrls = [];
+  S.newTicketFiles = [];
+  S.newTicketCreatedId = null;
   $('#formNew').reset();
   $('#fDetectedAt').value = toLocalInput(new Date());
   $('#fReportedBy').value = S.user ? S.user.name : '';
   $('#fReportedBy').readOnly = true;
   $('#fAssignee').innerHTML = '<option value="">Unassigned</option>';
-  $('#fTeam').value = 'NOC Team';
+  $('#newTicketFileInput').value = '';
+  $('#newTicketEvidencePanel').classList.add('hidden');
+  $('#newTicketAttachMenu').classList.add('hidden');
+  $('#btnNewFileUpload').setAttribute('aria-expanded', 'false');
+  renderNewTicketFiles();
+  lockNewTicketFields(false);
   $$('#formNew .invalid').forEach((el) => el.classList.remove('invalid'));
 }
 
@@ -1965,48 +2229,53 @@ function markInvalid(selector) {
 
 async function submitNewTicket(event) {
   event.preventDefault();
-  const title = $('#fTitle').value.trim();
-  const system = $('#fSystem').value.trim();
-  const dataCentreId = $('#fSite').value;
-  const description = $('#fDescription').value.trim();
-  if (!title || !system || !dataCentreId || !description) {
-    if (!title) markInvalid('#fTitle');
-    if (!system) markInvalid('#fSystem');
-    if (!dataCentreId) markInvalid('#fSite');
-    if (!description) markInvalid('#fDescription');
-    toast('Fill in the required fields (title, system, data centre, details)');
-    return;
-  }
-  const detectedValue = $('#fDetectedAt').value;
-  const payload = {
-    title,
-    system,
-    dataCentreId,
-    description,
-    category: $('#fCategory').value,
-    location: $('#fLocation').value.trim(),
-    severity: document.querySelector('input[name="severity"]:checked')?.value || 'P1',
-    source: $('#fSource').value,
-    impact: $('#fImpact').value.trim(),
-    team: $('#fTeam').value,
-    assigneeIds: $('#fAssignee').value ? [$('#fAssignee').value] : [],
-    detectedAt: detectedValue ? new Date(detectedValue).toISOString() : undefined,
-  };
-  const notifyOnCreate = $('#fNotify').checked;
+  let ticket = null;
   try {
-    const ticket = await api('POST', '/api/tickets', payload);
+    if (S.newTicketCreatedId) {
+      ticket = { id: S.newTicketCreatedId };
+    } else {
+      const title = $('#fTitle').value.trim();
+      const dataCentreId = $('#fSite').value;
+      const description = $('#fDescription').value.trim();
+      if (!title || !dataCentreId || !description) {
+        if (!title) markInvalid('#fTitle');
+        if (!dataCentreId) markInvalid('#fSite');
+        if (!description) markInvalid('#fDescription');
+        toast('Fill in the required fields (title, data centre, details)');
+        return;
+      }
+      const detectedValue = $('#fDetectedAt').value;
+      ticket = await api('POST', '/api/tickets', {
+        title,
+        system: title,
+        dataCentreId,
+        description,
+        severity: document.querySelector('input[name="severity"]:checked')?.value || 'P1',
+        source: $('#fSource').value,
+        assigneeIds: $('#fAssignee').value ? [$('#fAssignee').value] : [],
+        detectedAt: detectedValue ? new Date(detectedValue).toISOString() : undefined,
+      });
+      S.newTicketCreatedId = ticket.id;
+      lockNewTicketFields(true);
+    }
+
+    if (S.newTicketFiles.length) {
+      const files = new FormData();
+      S.newTicketFiles.forEach((file) => files.append('files', file, file.name));
+      ticket = await apiMultipart(`/api/tickets/${ticket.id}/attachments/batch`, files);
+    }
+
+    const number = ticket.number || `#${ticket.id}`;
     resetNewForm();
     closeModal('modalNew');
     await loadTickets();
-    if (notifyOnCreate) {
-      S.ticket = ticket;
-      renderTicketTable();
-      openNotify(ticket.id);
-    } else {
-      toast(`Ticket ${ticket.number} created`);
-    }
+    toast(`Ticket ${number} created${ticket.activity?.some((a) => a.type === 'attachment') ? ' with evidence' : ''}`);
   } catch (ex) {
-    toast(ex.message);
+    if (S.newTicketCreatedId) {
+      toast(`Ticket created, but evidence upload did not finish: ${ex.message}. Retry Create Ticket to try again.`);
+    } else {
+      toast(ex.message);
+    }
   }
 }
 
@@ -2015,14 +2284,13 @@ async function submitNewTicket(event) {
 function buildNotifyMessage(t) {
   const site = (t.dataCentreName || '').replace(' · ', ' – ');
   return [
-    `[${t.severity}] ${t.title}`,
+    `[${sevLabel(t.severity)}] ${t.title}`,
     '',
     `Ticket:      ${t.number}`,
     `Site:        ${site}${t.location ? ` · ${t.location}` : ''}`,
     `System:      ${t.system} (${t.category})`,
     `Detected:    ${fmtDateTime(t.detectedAt || t.createdAt)}`,
     `Created by:  ${t.createdByName || S.user.name}`,
-    `Impact:      ${t.impact || 'Under assessment'}`,
     '',
     'Details:',
     t.description,
@@ -2037,7 +2305,7 @@ function openNotify(ticketId) {
   S.notifyTicket = t;
   $('#nMessage').value = buildNotifyMessage(t);
   $('#notifySummary').innerHTML = `
-    <div class="ns-title">${esc(t.number)} · <span class="sev ${sevClass(t.severity)}">${esc(t.severity)}</span> ${esc(t.title)}</div>
+    <div class="ns-title">${esc(t.number)} · <span class="sev ${sevClass(t.severity)}">${esc(sevLabel(t.severity))}</span> ${esc(t.title)}</div>
     <div>${esc(t.dataCentreName || '')}${t.location ? ` · ${esc(t.location)}` : ''}</div>
     <div>Team: <strong>${esc(t.team)}</strong> · ${esc(TEAMS[t.team]?.desc || '')}</div>`;
   openModal('modalNotify');
@@ -2091,6 +2359,20 @@ function initEvents() {
     const btn = e.target.closest('[data-view]');
     if (btn) navigate(btn.dataset.view);
   });
+  window.addEventListener('popstate', () => renderRouteFromLocation());
+
+  const runDashboardAction = (card) => {
+    if (!card) return;
+    try {
+      const action = JSON.parse(card.dataset.dashboardAction);
+      navigate(action.view, action);
+    } catch (_) { toast('That dashboard shortcut could not be opened'); }
+  };
+  $('#dashContent').addEventListener('click', (e) => runDashboardAction(e.target.closest('[data-dashboard-action]')));
+  $('#dashContent').addEventListener('keydown', (e) => {
+    const card = e.target.closest('[data-dashboard-action]');
+    if (card && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); runDashboardAction(card); }
+  });
 
   // Logo returns to the dashboard (and refreshes it)
   const brand = $('#brandHome');
@@ -2103,6 +2385,10 @@ function initEvents() {
   // Topbar
   $('#btnLogout').addEventListener('click', logout);
   $('#btnNotifications').addEventListener('click', () => navigate('notifications'));
+  $('#btnTheme').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    applyTheme(next);
+  });
   $('#btnAvailability').addEventListener('click', async () => {
     const next = isOnsite(S.user.availability) ? 'OFFSITE' : 'ONSITE';
     try {
@@ -2115,18 +2401,19 @@ function initEvents() {
   });
 
   // Tickets filters
-  $('#searchInput').addEventListener('input', debounce((e) => { S.filters.search = e.target.value; loadTickets(); }));
-  $('#filterStatus').addEventListener('change', (e) => { S.filters.status = e.target.value; loadTickets(); });
-  $('#filterSeverity').addEventListener('change', (e) => { S.filters.severity = e.target.value; loadTickets(); });
-  $('#filterSite').addEventListener('change', (e) => { S.filters.site = e.target.value; loadTickets(); });
-  $('#filterAssignee').addEventListener('change', (e) => { S.filters.assignee = e.target.value; loadTickets(); });
+  $('#searchInput').addEventListener('input', debounce((e) => { S.filters.search = e.target.value; S.filters.resolved = ''; S.filters.excludeClosed = ''; S.filters.unassigned = ''; persistCurrentRoute(); loadTickets(); }));
+  $('#filterStatus').addEventListener('change', (e) => { S.filters.status = e.target.value; S.filters.resolved = ''; persistCurrentRoute(); loadTickets(); });
+  $('#filterSeverity').addEventListener('change', (e) => { S.filters.severity = e.target.value; S.filters.excludeClosed = ''; persistCurrentRoute(); loadTickets(); });
+  $('#filterSite').addEventListener('change', (e) => { S.filters.site = e.target.value; persistCurrentRoute(); loadTickets(); });
+  $('#filterAssignee').addEventListener('change', (e) => { S.filters.assignee = e.target.value; persistCurrentRoute(); loadTickets(); });
   $('#btnClearFilters').addEventListener('click', () => {
-    S.filters = { search: '', status: '', severity: '', site: '', assignee: '' };
+    S.filters = { search: '', status: '', severity: '', site: '', assignee: '', resolved: '', excludeClosed: '', unassigned: '' };
     $('#searchInput').value = '';
     $('#filterStatus').value = '';
     $('#filterSeverity').value = '';
     $('#filterSite').value = '';
     $('#filterAssignee').value = '';
+    persistCurrentRoute();
     loadTickets();
   });
   $('#btnClearEmpty').addEventListener('click', () => $('#btnClearFilters').click());
@@ -2139,6 +2426,7 @@ function initEvents() {
       const key = th.dataset.sort;
       if (S.sort.key === key) S.sort.dir = S.sort.dir === 'asc' ? 'desc' : 'asc';
       else S.sort = { key, dir: 'asc' };
+      persistCurrentRoute();
       renderTicketTable();
     };
     th.addEventListener('click', toggleSort);
@@ -2163,15 +2451,19 @@ function initEvents() {
     $('#attachMenu').classList.add('hidden');
     $('#attachInput').click();
   });
-  $('#menuCamera').addEventListener('click', openCamera);
+  $('#menuCamera').addEventListener('click', () => openCamera('reply'));
   $('#btnCapture').addEventListener('click', capturePhoto);
   document.addEventListener('click', (e) => {
     if (!e.target.closest('.reply-box')) $('#attachMenu').classList.add('hidden');
   });
   $('#attachInput').addEventListener('change', (e) => {
-    const MAX = 10 * 1024 * 1024;
     for (const file of e.target.files) {
-      if (file.size > MAX) { toast(`${file.name} is larger than 10 MB and was skipped`); continue; }
+      const ext = file.name.split('.').pop().toLowerCase();
+      if (!ALLOWED_FILE_MIMES[ext] || !ALLOWED_FILE_MIMES[ext].includes(file.type.toLowerCase())) {
+        toast(`${file.name}: file type or MIME type is not supported`);
+        continue;
+      }
+      if (file.size > 10 * 1024 * 1024) { toast(`${file.name} is larger than 10 MB and was skipped`); continue; }
       S.pendingFiles.push(file);
     }
     e.target.value = '';
@@ -2233,12 +2525,43 @@ function initEvents() {
     }
   });
 
-  // New ticket
+  // New alert ticket and private evidence uploads
   $('#btnNewTicket').addEventListener('click', () => { resetNewForm(); populateDcSelects(); openModal('modalNew'); });
   $('#formNew').addEventListener('submit', submitNewTicket);
   $('#fSite').addEventListener('change', refreshFormAssignees);
-  $('#fCategory').addEventListener('change', (e) => { $('#fTeam').value = CATEGORY_TEAM[e.target.value] || 'NOC Team'; });
   $('#formNew').addEventListener('input', (e) => { if (e.target.classList.contains('invalid')) e.target.classList.remove('invalid'); });
+  $('#btnNewFileUpload').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('#newTicketAttachMenu');
+    menu.classList.toggle('hidden');
+    $('#btnNewFileUpload').setAttribute('aria-expanded', menu.classList.contains('hidden') ? 'false' : 'true');
+  });
+  $('#btnNewChooseFiles').addEventListener('click', () => {
+    $('#newTicketAttachMenu').classList.add('hidden');
+    $('#btnNewFileUpload').setAttribute('aria-expanded', 'false');
+    $('#newTicketFileInput').click();
+  });
+  $('#btnNewCamera').addEventListener('click', () => {
+    $('#newTicketAttachMenu').classList.add('hidden');
+    $('#btnNewFileUpload').setAttribute('aria-expanded', 'false');
+    openCamera('new-ticket');
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.alert-details-composer')) {
+      $('#newTicketAttachMenu').classList.add('hidden');
+      $('#btnNewFileUpload').setAttribute('aria-expanded', 'false');
+    }
+  });
+  $('#newTicketFileInput').addEventListener('change', (e) => {
+    addNewTicketFiles(e.target.files);
+    e.target.value = '';
+  });
+  $('#newTicketFiles').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-remove-new-file]');
+    if (!btn) return;
+    S.newTicketFiles.splice(Number(btn.dataset.removeNewFile), 1);
+    renderNewTicketFiles();
+  });
 
   // Notify modal
   $('#btnSendNotify').addEventListener('click', sendNotify);
@@ -2250,7 +2573,7 @@ function initEvents() {
     const t = S.notifyTicket;
     if (!t) return;
     const address = TEAMS[t.team]?.email || '';
-    const subject = `[${t.severity}] ${t.number} · ${t.title}`;
+    const subject = `[${sevLabel(t.severity)}] ${t.number} · ${t.title}`;
     window.location.href = `mailto:${address}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent($('#nMessage').value)}`;
   });
 
@@ -2269,14 +2592,17 @@ function initEvents() {
     const row = e.target.closest('tr[data-user-id]');
     userRowAction(row.dataset.userId, btn.dataset.userAction);
   });
-  $('#userSearch').addEventListener('input', debounce((e) => { S.userFilters.search = e.target.value; S.userFilters.page = 1; renderUsersTable(); }));
-  $('#userRoleFilter').addEventListener('change', (e) => { S.userFilters.role = e.target.value; S.userFilters.page = 1; renderUsersTable(); });
-  $('#userDcFilter').addEventListener('change', (e) => { S.userFilters.dc = e.target.value; S.userFilters.page = 1; renderUsersTable(); });
-  $('#userStatusFilter').addEventListener('change', (e) => { S.userFilters.status = e.target.value; S.userFilters.page = 1; renderUsersTable(); });
+  const updateUserFilters = () => { S.userFilters.page = 1; persistCurrentRoute(); renderUsersTable(); };
+  $('#userSearch').addEventListener('input', debounce((e) => { S.userFilters.search = e.target.value; updateUserFilters(); }));
+  $('#userRoleFilter').addEventListener('change', (e) => { S.userFilters.role = e.target.value; updateUserFilters(); });
+  $('#userDcFilter').addEventListener('change', (e) => { S.userFilters.dc = e.target.value; updateUserFilters(); });
+  $('#userStatusFilter').addEventListener('change', (e) => { S.userFilters.status = e.target.value; updateUserFilters(); });
+  $('#userAvailabilityFilter').addEventListener('change', (e) => { S.userFilters.availability = e.target.value; updateUserFilters(); });
   $('#userPager').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-page]');
     if (!btn || btn.disabled) return;
     S.userFilters.page = Number(btn.dataset.page);
+    persistCurrentRoute();
     renderUsersTable();
   });
   $('#uRole').addEventListener('change', syncUserRoleFields);
@@ -2292,14 +2618,16 @@ function initEvents() {
   });
 
   // Audit
-  $('#auditSearch').addEventListener('input', debounce(() => renderAuditView()));
-  $('#auditEntityFilter').addEventListener('change', () => renderAuditView());
+  $('#auditSearch').addEventListener('input', debounce((e) => { S.auditFilters.search = e.target.value; persistCurrentRoute(); renderAuditView(); }));
+  $('#auditEntityFilter').addEventListener('change', (e) => { S.auditFilters.entity = e.target.value; persistCurrentRoute(); renderAuditView(); });
   $('#btnAuditRefresh').addEventListener('click', () => renderAuditView());
 
   // Alarms
   $('#alarmDcSelect').addEventListener('change', (e) => {
     S.alarmDcId = e.target.value;
+    S.alarmAllDataCentres = !S.alarmDcId;
     S.alarmSelection.clear();
+    persistCurrentRoute();
     loadAlarms();
     renderAivaStatus();
   });
@@ -2364,6 +2692,10 @@ function initEvents() {
       toast('All notifications marked read');
     } catch (ex) { toast(ex.message); }
   });
+  $('#notificationList').addEventListener('keydown', (e) => {
+    const item = e.target.closest('[data-notif-id]');
+    if (item && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); item.click(); }
+  });
   $('#notificationList').addEventListener('click', async (e) => {
     const item = e.target.closest('[data-notif-id]');
     if (!item) return;
@@ -2375,8 +2707,15 @@ function initEvents() {
       item.classList.remove('unread');
     }
     if (notif && notif.ticketId) {
-      await navigate('tickets');
       await selectTicket(notif.ticketId);
+      if (notif.activityId) {
+        const target = document.querySelector(`[data-msg-id="${notif.activityId}"], [data-activity-id="${notif.activityId}"]`);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          target.classList.add('activity-target');
+          setTimeout(() => target.classList.remove('activity-target'), 2400);
+        }
+      }
     }
   });
 
@@ -2402,8 +2741,6 @@ function initEvents() {
 }
 
 function init() {
-  $('#systemSuggestions').innerHTML = SYSTEMS.map((s) => `<option value="${esc(s)}"></option>`).join('');
-  $('#fTeam').innerHTML = Object.keys(TEAMS).map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
   $('#userSuggestions').innerHTML = '';
   initEvents();
   boot();

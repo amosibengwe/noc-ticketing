@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NOC Desk · Data Centre Incident &amp; Ticket Management</title>
   <link rel="icon" href="data:," />
+  <script src="theme-init.js"></script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -69,8 +70,11 @@
       </div>
       <div class="topbar-actions">
         <button class="on-shift on-shift-btn hidden" id="btnAvailability" type="button" title="Change your availability"></button>
-        <button class="btn ghost notif-btn" id="btnNotifications" type="button" title="Notifications">
+        <button class="btn ghost notif-btn" id="btnNotifications" type="button" title="Notifications" aria-label="Notifications">
           <span aria-hidden="true">✉</span><span id="notifCount" class="notif-count hidden">0</span>
+        </button>
+        <button class="btn ghost theme-toggle" id="btnTheme" type="button" aria-label="Switch theme" title="Switch theme">
+          <span id="themeIcon" aria-hidden="true">☾</span>
         </button>
         <span class="user-chip" id="userChip"></span>
         <button class="btn ghost" id="btnLogout" type="button">Sign out</button>
@@ -121,10 +125,11 @@
             </select>
             <select id="filterSeverity" aria-label="Filter by severity">
               <option value="">All severities</option>
-              <option value="P1">P1 · Critical</option>
-              <option value="P2">P2 · High</option>
-              <option value="P3">P3 · Medium</option>
-              <option value="P4">P4 · Low</option>
+              <option value="P1,P2">Critical or Urgent</option>
+              <option value="P1">Critical</option>
+              <option value="P2">Urgent</option>
+              <option value="P3">Warning</option>
+              <option value="P4">Event</option>
             </select>
             <select id="filterSite" aria-label="Filter by data centre">
               <option value="">All data centres</option>
@@ -146,7 +151,7 @@
                   <thead>
                     <tr>
                       <th class="sortable" data-sort="number">Ticket <span class="sort-ind"></span></th>
-                      <th class="sortable" data-sort="sev">Sev <span class="sort-ind"></span></th>
+                      <th class="sortable" data-sort="sev">Severity <span class="sort-ind"></span></th>
                       <th class="sortable" data-sort="title">Alert / system <span class="sort-ind"></span></th>
                       <th class="sortable" data-sort="dc">Data centre <span class="sort-ind"></span></th>
                       <th class="sortable" data-sort="status">Status <span class="sort-ind"></span></th>
@@ -195,7 +200,7 @@
                       <button type="button" id="menuUpload"><span aria-hidden="true">▤</span> Upload file</button>
                       <button type="button" id="menuCamera"><span aria-hidden="true">◉</span> Camera</button>
                     </div>
-                    <input type="file" id="attachInput" multiple hidden />
+                    <input type="file" id="attachInput" accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.jpg,.jpeg,.png,.webp,.gif" multiple hidden />
                     <textarea id="replyText" rows="3" placeholder="Write a reply… (Ctrl+Enter to send)"></textarea>
                   </div>
                   <div class="composer-actions">
@@ -319,6 +324,18 @@
           </div>
         </section>
 
+        <!-- Management-safe active alarm summary; no alarm detail access is granted here -->
+        <section id="view-alarm-summary" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Active alarm summary</h1>
+              <p class="view-sub">Active alarm totals by data centre. Alarm details remain restricted to NOC Operators and Administrators.</p>
+            </div>
+            <span id="alarmSummaryCount" class="muted"></span>
+          </div>
+          <div id="alarmSummaryRows" class="dash-grid"></div>
+        </section>
+
         <!-- Users -->
         <section id="view-users" class="view hidden">
           <div class="view-head">
@@ -337,6 +354,7 @@
             </div>
             <select id="userRoleFilter" aria-label="Filter by role">
               <option value="">All roles</option>
+              <option value="noc">Active NOC users</option>
               <option value="super_admin">Super Administrators</option>
               <option value="admin">Administrators</option>
               <option value="management">Management</option>
@@ -353,6 +371,11 @@
               <option value="Active">Active</option>
               <option value="Inactive">Inactive</option>
               <option value="Disabled">Disabled</option>
+            </select>
+            <select id="userAvailabilityFilter" aria-label="Filter technicians by availability">
+              <option value="">All availability</option>
+              <option value="ONSITE">Onsite</option>
+              <option value="OFFSITE">Offsite</option>
             </select>
           </section>
           <div class="table-card">
@@ -375,6 +398,37 @@
               </table>
             </div>
             <div id="userPager" class="pager"></div>
+          </div>
+        </section>
+
+        <!-- Read-only data centres available to this role -->
+        <section id="view-my-data-centres" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>My data centres</h1>
+              <p class="view-sub">Data centres available to your role.</p>
+            </div>
+            <span id="myDataCentreCount" class="muted"></span>
+          </div>
+          <div id="myDataCentres" class="dash-grid"></div>
+        </section>
+
+        <!-- Technicians available to the signed-in NOC operator -->
+        <section id="view-technicians" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Technicians online</h1>
+              <p class="view-sub">Onsite technicians at data centres available to your role.</p>
+            </div>
+            <span id="technicianCount" class="muted"></span>
+          </div>
+          <div class="table-card">
+            <div class="table-scroll">
+              <table class="ticket-table">
+                <thead><tr><th>Name</th><th>Email</th><th>Data centre</th><th>Availability</th><th>Active tickets</th></tr></thead>
+                <tbody id="technicianRows"></tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -529,7 +583,7 @@
           <div class="view-head">
             <div>
               <h1>Notifications</h1>
-              <p class="view-sub">Assignments and updates sent to you.</p>
+              <p class="view-sub">Assignments, updates, and ticket mentions sent to you.</p>
             </div>
             <div class="view-actions">
               <button class="btn ghost" id="btnReadAll" type="button">Mark all read</button>
@@ -549,7 +603,7 @@
       <div class="modal-head">
         <div>
           <h2 id="newTitle">New alert ticket</h2>
-          <p class="modal-sub">Log an alert found in a system and inform the technician team.</p>
+          <p class="modal-sub">Record an alert with supporting details and evidence.</p>
         </div>
         <button class="icon-btn" type="button" data-close="modalNew" aria-label="Close">×</button>
       </div>
@@ -559,38 +613,16 @@
             <input id="fTitle" maxlength="120" placeholder="e.g. UPS-04 on bypass – loss of redundancy" />
           </label>
 
-          <label class="field">Affected system <span class="req">*</span>
-            <input id="fSystem" list="systemSuggestions" placeholder="e.g. UPS-04, CRAC-3, Leaf-sw-12" />
-            <datalist id="systemSuggestions"></datalist>
-          </label>
-
-          <label class="field">Category
-            <select id="fCategory">
-              <option>Power</option>
-              <option>Cooling</option>
-              <option>Network</option>
-              <option>Server</option>
-              <option>Storage</option>
-              <option>Security</option>
-              <option>Environmental</option>
-              <option>Other</option>
-            </select>
-          </label>
-
-          <label class="field">Data centre / site <span class="req">*</span>
+          <label class="field span-2">Data centre / site <span class="req">*</span>
             <select id="fSite"></select>
-          </label>
-
-          <label class="field">Location (room / row / rack)
-            <input id="fLocation" placeholder="e.g. Hall 2 · Row B · Rack B12" />
           </label>
 
           <fieldset class="field span-2 severity-field">
             <legend>Severity <span class="req">*</span></legend>
-            <label><input type="radio" name="severity" value="P1" checked /> <span class="sev sev-p1">P1</span> Critical</label>
-            <label><input type="radio" name="severity" value="P2" /> <span class="sev sev-p2">P2</span> High</label>
-            <label><input type="radio" name="severity" value="P3" /> <span class="sev sev-p3">P3</span> Medium</label>
-            <label><input type="radio" name="severity" value="P4" /> <span class="sev sev-p4">P4</span> Low</label>
+            <label><input type="radio" name="severity" value="P1" checked /> <span class="sev sev-p1">Critical</span></label>
+            <label><input type="radio" name="severity" value="P2" /> <span class="sev sev-p2">Urgent</span></label>
+            <label><input type="radio" name="severity" value="P3" /> <span class="sev sev-p3">Warning</span></label>
+            <label><input type="radio" name="severity" value="P4" /> <span class="sev sev-p4">Event</span></label>
           </fieldset>
 
           <label class="field">Source
@@ -619,23 +651,27 @@
             </select>
           </label>
 
-          <label class="field span-2">Impacted services
-            <input id="fImpact" placeholder="e.g. Payment API, DCIM portal, Rack B12 customers" />
-          </label>
-
-          <label class="field span-2">Alert details <span class="req">*</span>
-            <textarea id="fDescription" rows="4" placeholder="What the monitoring system reported, observed symptoms, scope, and immediate checks performed…"></textarea>
-          </label>
-        </div>
-
-        <div class="notify-strip">
-          <label class="check"><input type="checkbox" id="fNotify" checked /> Notify technician team on create</label>
-          <select id="fTeam" aria-label="Team to notify"></select>
+          <div class="field span-2 alert-details-group">
+            <label for="fDescription">Alert details <span class="req">*</span></label>
+            <div class="alert-details-composer">
+              <button type="button" class="composer-plus alert-evidence-plus" id="btnNewFileUpload" aria-label="Add supporting files" aria-expanded="false" title="Add supporting files">+</button>
+              <div id="newTicketAttachMenu" class="attach-menu hidden">
+                <button type="button" id="btnNewChooseFiles"><span aria-hidden="true">▤</span> Upload file</button>
+                <button type="button" id="btnNewCamera"><span aria-hidden="true">◉</span> Camera</button>
+              </div>
+              <textarea id="fDescription" rows="4" placeholder="What the monitoring system reported, observed symptoms, scope, and immediate checks performed…"></textarea>
+              <input type="file" id="newTicketFileInput" accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.jpg,.jpeg,.png,.webp,.gif" multiple hidden />
+            </div>
+            <div id="newTicketEvidencePanel" class="evidence-field hidden">
+              <p class="small-note">PDF, Word, Excel, TXT, JPG, PNG, WEBP, or GIF · up to 10 MB per file, 5 files total.</p>
+              <div id="newTicketFiles" class="evidence-list hidden" aria-live="polite"></div>
+            </div>
+          </div>
         </div>
 
         <div class="modal-foot">
+          <button type="submit" class="btn primary">Create Ticket</button>
           <button type="button" class="btn ghost" data-close="modalNew">Cancel</button>
-          <button type="submit" class="btn primary">Create ticket</button>
         </div>
       </form>
     </div>
@@ -880,7 +916,7 @@
       <div class="modal-head">
         <div>
           <h2 id="cameraTitle">Camera</h2>
-          <p class="modal-sub">Take a photo and attach it to your reply.</p>
+          <p class="modal-sub">Take a photo and add it as supporting evidence.</p>
         </div>
         <button class="icon-btn" type="button" data-close="modalCamera" aria-label="Close">×</button>
       </div>

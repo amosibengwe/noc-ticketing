@@ -56,18 +56,55 @@ app.use((req, res, next) => {
 const asyncH = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const USER_ROLES = ['super_admin', 'admin', 'noc_operator', 'technician', 'management', 'customer', 'client'];
 const STATUSES = ['Open', 'Pending close', 'Pending reminder', 'Closed'];
+const SEVERITY_LABELS = { P1: 'Critical', P2: 'Urgent', P3: 'Warning', P4: 'Event' };
 
 /* ---------- attachment storage ---------- */
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_BATCH_FILES = 5;
+const MAX_BATCH_BYTES = 25 * 1024 * 1024;
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 } });
-const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_ATTACHMENT_BYTES, files: MAX_BATCH_FILES } });
+const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const ATTACHMENT_MIMES = {
+  '.pdf': new Set(['application/pdf']),
+  '.doc': new Set(['application/msword', 'application/octet-stream']),
+  '.docx': new Set(['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/zip']),
+  '.xls': new Set(['application/vnd.ms-excel', 'application/octet-stream']),
+  '.xlsx': new Set(['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/zip']),
+  '.txt': new Set(['text/plain']),
+  '.jpg': new Set(['image/jpeg']),
+  '.jpeg': new Set(['image/jpeg']),
+  '.png': new Set(['image/png']),
+  '.webp': new Set(['image/webp']),
+  '.gif': new Set(['image/gif']),
+};
 
 function safeExtension(name) {
   const ext = path.extname(String(name || '')).toLowerCase();
   return /^\.[a-z0-9]{1,10}$/.test(ext) ? ext : '';
+}
+
+function validateAttachment(file) {
+  const ext = safeExtension(file.originalname);
+  const mime = String(file.mimetype || '').toLowerCase();
+  if (!ATTACHMENT_MIMES[ext] || !ATTACHMENT_MIMES[ext].has(mime)) return 'File extension and MIME type are not supported';
+  const data = file.buffer;
+  if (['.jpg', '.jpeg'].includes(ext) && !(data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff)) return 'File content does not match its image type';
+  if (ext === '.png' && !data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'File content does not match its image type';
+  if (ext === '.webp' && !(data.length >= 12 && data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP')) return 'File content does not match its image type';
+  if (ext === '.gif' && !['GIF87a', 'GIF89a'].includes(data.toString('ascii', 0, 6))) return 'File content does not match its image type';
+  if (ext === '.pdf' && !data.subarray(0, 5).equals(Buffer.from('%PDF-'))) return 'File content does not match its document type';
+  if (['.doc', '.xls'].includes(ext) && !data.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))) return 'File content does not match its document type';
+  if (['.docx', '.xlsx'].includes(ext) && !(data.length >= 4 && data[0] === 0x50 && data[1] === 0x4b && [0x03, 0x05, 0x07].includes(data[2]) && [0x04, 0x06, 0x08].includes(data[3]))) return 'File content does not match its document type';
+  if (ext === '.txt') {
+    try {
+      if (data.includes(0)) return 'Text files cannot contain binary data';
+      new TextDecoder('utf-8', { fatal: true }).decode(data);
+    } catch (_) { return 'Text file must use UTF-8 encoding'; }
+  }
+  return null;
 }
 
 /* ============================================================
@@ -116,32 +153,44 @@ function actorRef(user) {
   return { id: user.id, name: user.name };
 }
 
-function addActivity(ticketId, actor, type, text, message) {
+function addActivity(ticketId, actor, type, text, message, { excludeNotificationUserIds = [] } = {}) {
   const result = db.prepare(
     `INSERT INTO ticket_activity (ticket_id, actor_id, actor_name, type, text, message, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(ticketId, actor ? actor.id : null, actor ? actor.name : 'system', type, text, message || null, now());
+  const activityId = Number(result.lastInsertRowid);
 
-  // Live updates for everyone subscribed to the ticket (except the actor).
-  const subscribers = db.prepare(
-    'SELECT user_id FROM ticket_subscriptions WHERE ticket_id = ? AND user_id != ?'
-  ).all(ticketId, actor ? actor.id : '');
-  if (subscribers.length) {
+  // Live updates for everyone subscribed to the ticket (except the actor and
+  // recipients receiving a more specific mention/tag notification).
+  const mentionedUsers = findMentionedUsers([text, message].filter(Boolean).join('\n'))
+    .filter((u) => !actor || u.id !== actor.id);
+  const mentionIds = mentionedUsers.map((u) => u.id);
+  const excluded = new Set([actor ? actor.id : '', ...excludeNotificationUserIds, ...mentionIds]);
+  const subscribers = db.prepare('SELECT user_id FROM ticket_subscriptions WHERE ticket_id = ?').all(ticketId)
+    .map((s) => s.user_id).filter((id) => !excluded.has(id));
+  if (subscribers.length || mentionedUsers.length) {
     const ticket = db.prepare('SELECT number FROM tickets WHERE id = ?').get(ticketId);
-    notify(subscribers.map((s) => s.user_id), ticketId, 'ticket_activity',
-      `Update: ${ticket ? ticket.number : ticketId}`,
-      `${actor ? actor.name : 'System'}: ${text}`);
+    if (subscribers.length) {
+      notify(subscribers, ticketId, 'ticket_activity',
+        `Update: ${ticket ? ticket.number : ticketId}`,
+        `${actor ? actor.name : 'System'}: ${text}`, activityId);
+    }
+    if (mentionedUsers.length) {
+      const excerpt = String(message || text).trim();
+      notify(mentionIds, ticketId, 'mention', `You were mentioned in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
+        `${actor ? actor.name : 'System'} mentioned you in ${ticket ? ticket.number : `ticket ${ticketId}`}: ${excerpt}`, activityId);
+    }
   }
-  return Number(result.lastInsertRowid);
+  return activityId;
 }
 
-function notify(userIds, ticketId, type, title, body) {
+function notify(userIds, ticketId, type, title, body, activityId = null) {
   const stmt = db.prepare(
-    `INSERT INTO notifications (user_id, ticket_id, type, title, body, read_at, created_at)
-     VALUES (?, ?, ?, ?, ?, NULL, ?)`
+    `INSERT OR IGNORE INTO notifications (user_id, ticket_id, activity_id, type, title, body, read_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`
   );
   for (const userId of [...new Set(userIds.filter(Boolean))]) {
-    stmt.run(userId, ticketId == null ? null : ticketId, type, title, body || null, now());
+    stmt.run(userId, ticketId == null ? null : ticketId, activityId, type, title, body || null, now());
   }
 }
 
@@ -852,7 +901,7 @@ app.delete('/api/data-centres/:id', requireAuth, requireRole(ADMIN_ROLES), (req,
    ============================================================ */
 
 app.get('/api/tickets', requireAuth, (req, res) => {
-  const { status, severity, dataCentreId, assigneeId, search, limit = 300 } = req.query;
+  const { status, severity, dataCentreId, assigneeId, search, resolved, excludeClosed, unassigned, limit } = req.query;
   const scope = ticketScopeClause(req.user, 't');
   const where = [scope.sql];
   const params = [...scope.params];
@@ -862,7 +911,17 @@ app.get('/api/tickets', requireAuth, (req, res) => {
     where.push('t.status = ?');
     params.push(status);
   }
-  if (severity) { where.push('t.severity = ?'); params.push(severity); }
+  if (resolved === '1' || resolved === 'true') where.push("t.status IN ('Pending close','Closed')");
+  if (excludeClosed === '1' || excludeClosed === 'true') where.push("t.status != 'Closed'");
+  if (unassigned === '1' || unassigned === 'true') where.push('t.assignee_id IS NULL');
+  if (severity) {
+    const severities = String(severity).split(',').filter(Boolean);
+    if (!severities.length || severities.some((value) => !['P1', 'P2', 'P3', 'P4'].includes(value))) {
+      return res.status(400).json({ error: 'Invalid severity' });
+    }
+    where.push(`t.severity IN (${severities.map(() => '?').join(',')})`);
+    params.push(...severities);
+  }
   if (dataCentreId) { where.push('t.data_centre_id = ?'); params.push(dataCentreId); }
   if (assigneeId) { where.push(`(t.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = t.id AND ta.user_id = ?))`); params.push(assigneeId, assigneeId); }
   if (search) {
@@ -870,8 +929,10 @@ app.get('/api/tickets', requireAuth, (req, res) => {
     const q = `%${search}%`;
     params.push(q, q, q, q, q);
   }
-  const rows = db.prepare(`${TICKET_SELECT} WHERE ${where.join(' AND ')} ORDER BY t.created_at DESC LIMIT ?`)
-    .all(...params, Math.min(Number(limit) || 300, 1000));
+  const sqlLimit = limit === undefined ? '' : ' LIMIT ?';
+  if (limit !== undefined) params.push(Math.min(Number(limit) || 300, 1000));
+  const rows = db.prepare(`${TICKET_SELECT} WHERE ${where.join(' AND ')} ORDER BY t.created_at DESC${sqlLimit}`)
+    .all(...params);
   res.json(rows.map((r) => ticketPublic(r)));
 });
 
@@ -908,6 +969,20 @@ app.delete('/api/tickets/:id/subscribe', requireAuth, (req, res) => {
 
 const TAGGABLE_ROLES = ['super_admin', 'admin', 'noc_operator', 'management', 'technician'];
 
+function findMentionedUsers(text) {
+  const value = String(text || '');
+  if (!value.includes('@')) return [];
+  const users = db.prepare(
+    `SELECT id, name, username FROM users
+     WHERE active = 1 AND account_status = 'Active'
+       AND role IN (${TAGGABLE_ROLES.map(() => '?').join(',')})`
+  ).all(...TAGGABLE_ROLES);
+  return users.filter((user) => [user.username, user.name].filter(Boolean).some((label) => {
+    const escaped = String(label).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^\\w])@${escaped}(?![\\w])`, 'i').test(value);
+  }));
+}
+
 app.get('/api/users/taggable', requireAuth, (req, res) => {
   const rows = db.prepare(
     `SELECT id, name, role FROM users
@@ -926,12 +1001,18 @@ app.post('/api/tickets/:id/tags', requireAuth, (req, res) => {
 
   const userId = String((req.body || {}).userId || '');
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  if (!target || !TAGGABLE_ROLES.includes(target.role)) {
+  if (!target || !target.active || (target.account_status || 'Active') !== 'Active' || !TAGGABLE_ROLES.includes(target.role)) {
     return res.status(400).json({ error: 'That user cannot be tagged' });
   }
-  db.prepare('INSERT OR IGNORE INTO ticket_user_tags (ticket_id, user_id, tagged_by, created_at) VALUES (?, ?, ?, ?)')
+  const inserted = db.prepare('INSERT OR IGNORE INTO ticket_user_tags (ticket_id, user_id, tagged_by, created_at) VALUES (?, ?, ?, ?)')
     .run(row.id, userId, req.user.id, now());
-  addActivity(row.id, req.user, 'tag', `Tagged ${target.name} (${target.role})`);
+  if (inserted.changes) {
+    const activityId = addActivity(row.id, req.user, 'tag', `Tagged ${target.name} (${target.role})`, null,
+      { excludeNotificationUserIds: [target.id] });
+    const text = `Tagged ${target.name} (${target.role})`;
+    notify([target.id], row.id, 'mention', `You were tagged in ${row.number}`,
+      `${req.user.name} tagged you in ${row.number}: ${text}`, activityId);
+  }
   res.json(ticketPublic(getTicketRow(row.id), { withActivity: true }));
 });
 
@@ -965,8 +1046,9 @@ function validateAssignees(actor, dcId, userIds) {
 
 app.post('/api/tickets', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
   const body = req.body || {};
-  const { title, system, dataCentreId, description = '' } = body;
-  if (!title || !system || !dataCentreId) return res.status(400).json({ error: 'Title, affected system and data centre are required' });
+  const { title, dataCentreId, description = '' } = body;
+  const system = String(body.system || title || 'General').trim();
+  if (!title || !dataCentreId) return res.status(400).json({ error: 'Title and data centre are required' });
   if (!canAccessDataCentre(req.user, dataCentreId)) return res.status(403).json({ error: 'No access to that data centre' });
 
   const severity = ['P1', 'P2', 'P3', 'P4'].includes(body.severity) ? body.severity : 'P3';
@@ -1032,7 +1114,7 @@ app.post('/api/tickets/from-alarms', requireAuth, requireRole(['noc_operator', '
         alarm.description || 'Alarm',
         `Device: ${alarm.device_name || '-'}`,
         `Site: ${alarm.site_name || '-'}`,
-        `Priority: ${alarm.priority || '-'}${alarm.duration ? ` / active ${alarm.duration}` : ''}`,
+        `Severity: ${SEVERITY_LABELS[alarm.severity] || 'Warning'}${alarm.duration ? ` / active ${alarm.duration}` : ''}`,
         `Triggered: ${alarm.triggered_at || '-'}`,
       ].join('\n');
 
@@ -1131,7 +1213,7 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
     if (!admin && req.user.role !== 'noc_operator') return res.status(403).json({ error: 'Only NOC Operators or administrators can change priority' });
     if (!['P1', 'P2', 'P3', 'P4'].includes(body.severity)) return res.status(400).json({ error: 'Invalid severity' });
     changes.severity = body.severity;
-    activity.push(['status', `Priority changed ${t.severity} → ${body.severity}`]);
+    activity.push(['status', `Severity changed ${SEVERITY_LABELS[t.severity]} → ${SEVERITY_LABELS[body.severity]}`]);
   }
 
   if (body.dataCentreId !== undefined && body.dataCentreId !== t.data_centre_id) {
@@ -1204,39 +1286,79 @@ app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
   res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
 });
 
-/* ---------- attachments (max 10 MB, stored on the data volume) ---------- */
+/* ---------- attachments (private data-volume storage; 10 MB/file) ---------- */
 
-app.post('/api/tickets/:id/attachments', requireAuth, (req, res, next) => {
-  upload.single('file')(req, res, (err) => {
-    if (err) {
-      if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'File is larger than the 10 MB limit' });
-      return res.status(400).json({ error: err.message || 'Upload failed' });
-    }
-    next();
-  });
-}, (req, res) => {
-  const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
-  if (!t) return res.status(404).json({ error: 'Ticket not found' });
-  const mayReply = canWorkOnTicket(req.user, t) || (req.user.role === 'management' && canSeeTicket(req.user, t));
+function uploadPermission(req, res, next) {
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+  const mayReply = canWorkOnTicket(req.user, ticket) || (req.user.role === 'management' && canSeeTicket(req.user, ticket));
   if (!mayReply) return res.status(403).json({ error: 'No access to this ticket' });
-  if (!req.file) return res.status(400).json({ error: 'No file received' });
+  req.uploadTicket = ticket;
+  next();
+}
 
-  const id = newId('att');
-  const storedName = id + safeExtension(req.file.originalname);
-  fs.writeFileSync(path.join(UPLOAD_DIR, storedName), req.file.buffer);
+function parseUpload(field, multiple = false) {
+  return (req, res, next) => {
+    const parser = multiple ? upload.array(field, MAX_BATCH_FILES) : upload.single(field);
+    parser(req, res, (err) => {
+      if (err) {
+        if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'File is larger than the 10 MB limit' });
+        if (err.code === 'LIMIT_FILE_COUNT') return res.status(400).json({ error: `No more than ${MAX_BATCH_FILES} files may be uploaded at once` });
+        return res.status(400).json({ error: err.message || 'Upload failed' });
+      }
+      next();
+    });
+  };
+}
 
-  tx(() => {
-    const activityId = addActivity(t.id, req.user, 'attachment', `Attached ${req.file.originalname}`);
-    db.prepare(
-      `INSERT INTO attachments (id, ticket_id, activity_id, filename, mime, size, stored_name, uploaded_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, t.id, activityId, req.file.originalname, req.file.mimetype || 'application/octet-stream',
-      req.file.size, storedName, req.user.id, now());
-    db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), t.id);
-  });
+function saveTicketAttachments(ticket, user, files, req, res) {
+  if (!files.length) return res.status(400).json({ error: 'No file received' });
+  if (files.reduce((sum, file) => sum + file.size, 0) > MAX_BATCH_BYTES) {
+    return res.status(400).json({ error: 'Combined upload size cannot exceed 25 MB' });
+  }
+  for (const file of files) {
+    const error = validateAttachment(file);
+    if (error) return res.status(400).json({ error: `${file.originalname}: ${error}` });
+  }
 
-  audit(actorRef(req.user), 'ticket.attachment', 'ticket', t.id, { filename: req.file.originalname, size: req.file.size }, clientIp(req));
-  res.status(201).json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
+  const storedFiles = files.map((file) => ({
+    file,
+    id: newId('att'),
+    storedName: newId('file') + safeExtension(file.originalname),
+  }));
+  try {
+    for (const item of storedFiles) fs.writeFileSync(path.join(UPLOAD_DIR, item.storedName), item.file.buffer, { flag: 'wx', mode: 0o600 });
+    tx(() => {
+      const names = storedFiles.map((item) => item.file.originalname);
+      const activityId = addActivity(ticket.id, user, 'attachment', `Attached evidence: ${names.join(', ')}`);
+      const insert = db.prepare(
+        `INSERT INTO attachments (id, ticket_id, activity_id, filename, mime, size, stored_name, uploaded_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const item of storedFiles) {
+        insert.run(item.id, ticket.id, activityId, item.file.originalname, item.file.mimetype,
+          item.file.size, item.storedName, user.id, now());
+      }
+      db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), ticket.id);
+    });
+  } catch (error) {
+    for (const item of storedFiles) {
+      try { fs.unlinkSync(path.join(UPLOAD_DIR, item.storedName)); } catch (_) { /* file may not have been written */ }
+    }
+    throw error;
+  }
+
+  audit(actorRef(user), 'ticket.attachment', 'ticket', ticket.id,
+    { filenames: storedFiles.map((item) => item.file.originalname), size: storedFiles.reduce((sum, item) => sum + item.file.size, 0) }, clientIp(req));
+  return res.status(201).json(ticketPublic(getTicketRow(ticket.id), { withActivity: true }));
+}
+
+app.post('/api/tickets/:id/attachments', requireAuth, uploadPermission, parseUpload('file'), (req, res) => {
+  return saveTicketAttachments(req.uploadTicket, req.user, req.file ? [req.file] : [], req, res);
+});
+
+app.post('/api/tickets/:id/attachments/batch', requireAuth, uploadPermission, parseUpload('files', true), (req, res) => {
+  return saveTicketAttachments(req.uploadTicket, req.user, req.files || [], req, res);
 });
 
 app.get('/api/attachments/:id', requireAuth, (req, res) => {
@@ -1373,7 +1495,7 @@ app.get('/api/alarms', requireAuth, requireRole(['noc_operator', 'admin', 'super
      LEFT JOIN tickets t ON t.id = a.ticket_id
      WHERE a.data_centre_id IN (${ids.map(() => '?').join(',')})
        ${includeCleared === 'true' ? '' : 'AND a.is_cleared = 0'}
-     ORDER BY a.triggered_at DESC LIMIT 500`
+     ORDER BY a.triggered_at DESC `
   ).all(...ids);
   res.json(rows.map(alarmPublic));
 });
@@ -1430,11 +1552,11 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
   ).all().map((a) => ({ id: a.id, ticketNumber: a.number, actor: a.actor_name, text: a.text, ts: a.created_at }));
 
   if (isAdmin(user)) {
-    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status != 'Closed'").get().c;
+    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status = 'Open'").get().c;
     const total = db.prepare('SELECT COUNT(*) AS c FROM tickets').get().c;
     const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status != 'Closed'").get().c;
     const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Pending close','Closed')").get().c;
-    const users = db.prepare("SELECT COUNT(*) AS c FROM users WHERE active = 1 AND account_status = 'Active'").get().c;
+    const users = db.prepare("SELECT COUNT(*) AS c FROM users WHERE active = 1 AND account_status = 'Active' AND role IN ('admin','super_admin','noc_operator','technician','management')").get().c;
     const techTotal = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active'").get().c;
     const techOnline = db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'technician' AND active = 1 AND account_status = 'Active' AND availability = 'onsite'").get().c;
     const alarmsActive = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE is_cleared = 0').get().c;
@@ -1472,7 +1594,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
 
   if (user.role === 'management') {
     const total = db.prepare('SELECT COUNT(*) AS c FROM tickets').get().c;
-    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status != 'Closed'").get().c;
+    const open = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status = 'Open'").get().c;
     const critical = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE severity IN ('P1','P2') AND status != 'Closed'").get().c;
     const resolved = db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE status IN ('Pending close','Closed')").get().c;
     const alarmsActive = db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE is_cleared = 0').get().c;
@@ -1504,7 +1626,7 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
         id: dcId,
         name: dc.name,
         alarms: db.prepare('SELECT COUNT(*) AS c FROM alarms WHERE data_centre_id = ? AND is_cleared = 0').get(dcId).c,
-        openTickets: db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status != 'Closed'").get(dcId).c,
+        openTickets: db.prepare("SELECT COUNT(*) AS c FROM tickets WHERE data_centre_id = ? AND status = 'Open'").get(dcId).c,
         availableTechnicians: db.prepare(
           `SELECT COUNT(*) AS c FROM user_data_centres udc JOIN users u ON u.id = udc.user_id
            WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1
@@ -1521,8 +1643,8 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
       role: user.role,
       totals: {
         dataCentres: dcIds.length,
-        openTickets: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND status != 'Closed'`).get(...dcIds).c,
-        unassigned: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND assignee_id IS NULL AND status != 'Closed'`).get(...dcIds).c,
+        openTickets: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND status = 'Open'`).get(...dcIds).c,
+        unassigned: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND assignee_id IS NULL AND status = 'Open'`).get(...dcIds).c,
         critical: db.prepare(`SELECT COUNT(*) AS c FROM tickets WHERE ${scope} AND severity IN ('P1','P2') AND status != 'Closed'`).get(...dcIds).c,
         alarmsActive: db.prepare(`SELECT COUNT(*) AS c FROM alarms WHERE ${scope.replace(/data_centre_id/g, 'data_centre_id')} AND is_cleared = 0`).get(...dcIds).c,
         availableTechnicians: perDc.reduce((s, d) => s + d.availableTechnicians, 0),
@@ -1585,7 +1707,7 @@ app.get('/api/notifications', requireAuth, (req, res) => {
   res.json({
     unread,
     items: rows.map((n) => ({
-      id: n.id, ticketId: n.ticket_id, type: n.type, title: n.title, body: n.body, readAt: n.read_at, ts: n.created_at,
+      id: n.id, ticketId: n.ticket_id, activityId: n.activity_id || null, type: n.type, title: n.title, body: n.body, readAt: n.read_at, ts: n.created_at,
     })),
   });
 });
@@ -1632,7 +1754,11 @@ app.get('/api/health', (_req, res) => {
    static GUI
    ============================================================ */
 
-app.use(express.static(ROOT, { index: false, maxAge: 0 }));
+// Serve only the frontend bundle. A broad static root would also expose backend
+// files and private uploaded data beneath backend/data to unauthenticated users.
+for (const asset of ['app.js', 'styles.css', 'theme-init.js', 'logo-globe.png']) {
+  app.get(`/${asset}`, (_req, res) => res.sendFile(path.join(ROOT, asset)));
+}
 app.get('/', (_req, res) => res.sendFile(path.join(ROOT, 'index.html')));
 app.get('/setup', (_req, res) => res.sendFile(path.join(ROOT, 'index.html')));
 

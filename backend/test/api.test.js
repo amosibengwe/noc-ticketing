@@ -277,6 +277,13 @@ async function main() {
       check(`technician ${status} filter is assigned-ticket scoped`,
         filtered.status === 200 && filtered.json.length === expected && filtered.json.every((t) => t.assignees?.some((a) => a.id === tech1Id)));
     }
+    const resolvedTickets = await api('GET', '/api/tickets?resolved=1', undefined, tech1);
+    check('resolved ticket shortcut includes Pending close and Closed assigned tickets',
+      resolvedTickets.status === 200 && resolvedTickets.json.length === 1 && resolvedTickets.json[0].status === 'Closed');
+    const criticalActive = await api('GET', '/api/tickets?severity=P1,P2&excludeClosed=1', undefined, tech1);
+    check('critical shortcut filters P1/P2 and excludes Closed', criticalActive.status === 200 && criticalActive.json.length === 0);
+    check('unknown ticket status filters are rejected',
+      (await api('GET', '/api/tickets?status=NotAStatus', undefined, tech1)).status === 400);
 
     const history = await api('GET', `/api/tickets/${ticket1Id}`, undefined, amos);
     check('full activity history is recorded',
@@ -302,8 +309,8 @@ async function main() {
     check('admin imports an AIVA alarm for Beta', importBeta.status === 200);
 
     const alarmsAlpha = await api('GET', `/api/alarms?dataCentreId=${alphaId}`, undefined, eng);
-    check('engineer sees Alpha alarms',
-      alarmsAlpha.json.length === 1 && alarmsAlpha.json[0].siteId === 'site-alpha');
+    check('engineer sees Alpha alarms with the mapped Critical severity stored as P1',
+      alarmsAlpha.json.length === 1 && alarmsAlpha.json[0].siteId === 'site-alpha' && alarmsAlpha.json[0].severity === 'P1');
     check('NOC Engineer can request Beta alarms too',
       (await api('GET', `/api/alarms?dataCentreId=${betaId}`, undefined, eng)).status === 200);
     const alarmsBeta = await api('GET', `/api/alarms?dataCentreId=${betaId}`, undefined, tech2);
@@ -349,6 +356,22 @@ async function main() {
       const dash = await api('GET', '/api/dashboard', undefined, cookie);
       check(`${who} dashboard responds with role ${role}`, dash.status === 200 && dash.json.role === role);
     }
+    const adminDash = await api('GET', '/api/dashboard', undefined, amos);
+    const allTickets = await api('GET', '/api/tickets', undefined, amos);
+    const openTickets = await api('GET', '/api/tickets?status=Open', undefined, amos);
+    const resolvedList = await api('GET', '/api/tickets?resolved=1', undefined, amos);
+    const criticalList = await api('GET', '/api/tickets?severity=P1,P2&excludeClosed=1', undefined, amos);
+    check('dashboard ticket totals match the corresponding filtered lists',
+      adminDash.json.totals.tickets === allTickets.json.length
+      && adminDash.json.totals.open === openTickets.json.length
+      && adminDash.json.totals.resolved === resolvedList.json.length
+      && adminDash.json.totals.critical === criticalList.json.length);
+    const activeNocUsers = (await api('GET', '/api/users', undefined, amos)).json
+      .filter((u) => u.active && ['admin', 'super_admin', 'noc_operator', 'technician', 'management'].includes(u.role));
+    check('active NOC user dashboard count matches the active NOC user list', adminDash.json.totals.users === activeNocUsers.length);
+    const activeAlarms = await api('GET', '/api/alarms', undefined, amos);
+    check('active alarm dashboard count matches the accessible active alarm list', adminDash.json.totals.alarmsActive === activeAlarms.json.length);
+
     const auditLog = await api('GET', '/api/audit?limit=100', undefined, amos);
     const actions = new Set(auditLog.json.map((a) => a.action));
     check('audit log records logins, user and ticket actions',
@@ -489,9 +512,28 @@ async function main() {
       (await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'hi' }, cust)).status === 403);
 
     console.log('\n[20] User tags on tickets');
+    const tagRecipient = (await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' })).cookie;
+    const unrelatedRecipient = (await api('POST', '/api/auth/login', { email: 'tina@test.local', password: 'ResetPass123!' })).cookie;
     const tagRes = await api('POST', `/api/tickets/${ticket1Id}/tags`, { userId: tech1Id }, eng);
     check('engineer tags a user on the ticket',
       tagRes.status === 200 && (tagRes.json.taggedUsers || []).some((u) => u.id === tech1Id));
+    const tagNotifications = await api('GET', '/api/notifications', undefined, tagRecipient);
+    check('only the tagged user receives a notification identifying the tagger and ticket',
+      tagNotifications.json.items.some((n) => n.type === 'mention' && n.ticketId === ticket1Id
+        && /Eve Engineer tagged you in NOC-/.test(n.body || '')));
+    const repeatTag = await api('POST', `/api/tickets/${ticket1Id}/tags`, { userId: tech1Id }, eng);
+    const afterRepeatTag = await api('GET', '/api/notifications', undefined, tagRecipient);
+    check('repeating the same tag does not create a duplicate notification',
+      repeatTag.status === 200 && afterRepeatTag.json.items.filter((n) => n.type === 'mention' && n.ticketId === ticket1Id).length
+        === tagNotifications.json.items.filter((n) => n.type === 'mention' && n.ticketId === ticket1Id).length);
+    const unrelatedNotifications = await api('GET', '/api/notifications', undefined, unrelatedRecipient);
+    check('unmentioned users do not receive the tag notification',
+      !unrelatedNotifications.json.items.some((n) => n.type === 'mention' && n.ticketId === ticket1Id));
+    const mentionedNote = await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: '@tom.tech please verify the rack' }, eng);
+    const afterMention = await api('GET', '/api/notifications', undefined, tagRecipient);
+    check('comment mentions notify the matching user and include the comment/activity link',
+      mentionedNote.status === 200 && afterMention.json.items.some((n) => n.type === 'mention'
+        && n.activityId && n.ticketId === ticket1Id && (n.body || '').includes('@tom.tech please verify the rack')));
     const taggable = await api('GET', '/api/users/taggable', undefined, eng);
     check('taggable users list includes supervisors, management and technicians',
       taggable.status === 200 && taggable.json.some((u) => u.role === 'super_admin')
@@ -516,6 +558,20 @@ async function main() {
     const uploadCookie = (await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' })).cookie;
     const upload = await uploadFile(uploadCookie, ticket1Id, 'site-photo.txt', 'rack temperature normal');
     check('technician uploads an attachment to their ticket', upload.status === 201);
+    const invalidMime = await uploadFile(uploadCookie, ticket1Id, 'evidence.pdf', 'not a pdf', 'text/plain');
+    check('attachments reject mismatched extensions and MIME types', invalidMime.status === 400);
+    const batchForm = new FormData();
+    batchForm.append('files', new Blob(['%PDF-1.4\n'], { type: 'application/pdf' }), 'evidence.pdf');
+    batchForm.append('files', new Blob([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])], { type: 'image/png' }), 'photo.png');
+    const batchRes = await fetch(`${BASE}/api/tickets/${ticket1Id}/attachments/batch`, {
+      method: 'POST', headers: { 'x-requested-with': 'noc-desk', cookie: uploadCookie }, body: batchForm,
+    });
+    const batchJson = await batchRes.json();
+    const batchActivity = (batchJson.activity || []).find((a) => a.type === 'attachment' && a.attachments.length === 2);
+    check('multiple documents and photos attach to the same ticket activity',
+      batchRes.status === 201 && Boolean(batchActivity)
+        && batchActivity.attachments.some((f) => f.filename === 'evidence.pdf')
+        && batchActivity.attachments.some((f) => f.filename === 'photo.png'));
     const attEntry = (upload.json.activity || []).find((a) => a.type === 'attachment');
     check('attachment is linked to a conversation entry',
       Boolean(attEntry) && attEntry.attachments.length === 1 && attEntry.attachments[0].filename === 'site-photo.txt');

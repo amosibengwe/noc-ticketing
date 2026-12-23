@@ -107,11 +107,15 @@ function categoryTeam(category) {
 }
 
 function severityOf(priority) {
-  switch (String(priority || '')) {
-    case 'Urgent': return 'P1';
-    case 'Critical': return 'P2';
-    case 'Warning': return 'P3';
-    case 'Event': return 'P4';
+  switch (String(priority || '').trim().toLowerCase()) {
+    case 'critical':
+    case 'p1': return 'P1';
+    case 'urgent':
+    case 'p2': return 'P2';
+    case 'warning':
+    case 'p3': return 'P3';
+    case 'event':
+    case 'p4': return 'P4';
     default: return 'P3';
   }
 }
