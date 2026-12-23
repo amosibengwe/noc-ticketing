@@ -2547,12 +2547,28 @@ function initEvents() {
     menu.classList.toggle('hidden');
     $('#btnMenuToggle').setAttribute('aria-expanded', menu.classList.contains('hidden') ? 'false' : 'true');
   });
+  const closeTopbarMenus = () => {
+    $('#accountMenu').classList.add('hidden');
+    $('#quickMenu').classList.add('hidden');
+    $('#btnAccount').setAttribute('aria-expanded', 'false');
+    $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
+  };
+
+  // Use capture so another control cannot swallow the click before menus close.
+  document.addEventListener('pointerdown', (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target || (!target.closest('.account-wrap') && !target.closest('#btnMenuToggle') && !target.closest('#quickMenu'))) {
+      closeTopbarMenus();
+    }
+  }, true);
+
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('.account-wrap')) {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target || (!target.closest('.account-wrap'))) {
       $('#accountMenu').classList.add('hidden');
       $('#btnAccount').setAttribute('aria-expanded', 'false');
     }
-    if (!e.target.closest('#btnMenuToggle') && !e.target.closest('#quickMenu')) {
+    if (!target || (!target.closest('#btnMenuToggle') && !target.closest('#quickMenu'))) {
       $('#quickMenu').classList.add('hidden');
       $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
     }
@@ -2578,6 +2594,9 @@ function initEvents() {
   } else {
     closeTopbarMenusOnDesktop.addListener(handleTopbarBreakpoint);
   }
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 720) closeTopbarMenus();
+  });
   handleTopbarBreakpoint(closeTopbarMenusOnDesktop);
   $('#btnAvailability').addEventListener('click', async () => {
     const next = isOnsite(S.user.availability) ? 'OFFSITE' : 'ONSITE';
