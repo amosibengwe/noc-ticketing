@@ -1347,6 +1347,51 @@ button { cursor: pointer; }
 .sync-pill.bad { color: var(--p1); border-color: rgba(255, 77, 94, 0.4); }
 .sync-pill.idle { color: var(--faint); }
 
+/* ---------- Alarm console guide ---------- */
+
+.alarm-guide { margin: 12px 0 16px; }
+.alarm-guide-body { padding: 2px 14px 14px; }
+.alarm-guide-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 28px;
+}
+.alarm-guide-wide { grid-column: 1 / -1; }
+.alarm-guide h3 {
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--accent);
+  margin: 12px 0 8px;
+}
+.alarm-guide ol,
+.alarm-guide ul {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.alarm-guide li strong { color: var(--text); }
+.alarm-guide code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0 5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.alarm-guide .side-hint { margin-top: 10px; }
+
+@media (max-width: 900px) {
+  .alarm-guide-grid { grid-template-columns: 1fr; }
+}
+
 .col-check { width: 34px; }
 .col-check input { accent-color: var(--accent); }
 

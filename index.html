@@ -231,6 +231,57 @@
             </label>
             <div id="alarmSyncStatus" class="alarm-sync-status"></div>
           </div>
+
+          <details class="side-section alarm-guide" open>
+            <summary>How to work with AIVA alarms <span class="chip chip-role-technician">Agent guide</span></summary>
+            <div class="alarm-guide-body">
+              <div class="alarm-guide-grid">
+                <section>
+                  <h3>Every agent — daily workflow</h3>
+                  <ol>
+                    <li><strong>Check the connection pill above.</strong> Green <em>AIVA connected</em> means live alarms are flowing. Amber <em>token not configured</em> or red <em>connection error</em> means stop and call an administrator — do not work from old data.</li>
+                    <li><strong>Choose the data centre</strong> in the dropdown (only your authorized sites are listed). Use <em>Open … in AIVA ↗</em> to verify an alarm in AIVA itself.</li>
+                    <li><strong>Refresh alarms</strong> to pull the latest from AIVA now. With auto-sync on, the server also syncs in the background and this page updates itself.</li>
+                    <li><strong>Work critical first.</strong> Alarms are sorted Urgent → Critical → Warning → Event (P1 → P4), and the counter shows how many critical/urgent alarms need action.</li>
+                    <li><strong>Tick the alarm(s)</strong>, press <em>Create tickets from selection</em>, then assign at least one <strong>ONSITE technician of that same data centre</strong>. Greyed-out OFFSITE technicians cannot be selected.</li>
+                    <li><strong>Confirm.</strong> One ticket is created per alarm, the alarm then shows its ticket number and cannot be ticketed again. Follow it under <em>Tickets</em>.</li>
+                  </ol>
+                </section>
+
+                <section>
+                  <h3>Who can use this console</h3>
+                  <ul>
+                    <li><strong>NOC Operator / Administrator / Super Administrator:</strong> view alarms, refresh/sync, create tickets from alarms and assign technicians.</li>
+                    <li><strong>Technician:</strong> no Alarm Console access. A technician becomes assignable only after signing in and setting themselves <strong>ONSITE</strong> (top bar), then works their assigned tickets under <em>Tickets</em>.</li>
+                    <li><strong>Management / Customer / Client:</strong> no Alarm Console access.</li>
+                    <li>These rules are enforced by the backend API, not only by hiding buttons.</li>
+                  </ul>
+
+                  <h3>Admin only — connect NOC Desk to AIVA (one time)</h3>
+                  <ol>
+                    <li>Sign in as an <strong>Administrator</strong> → <em>Settings → AIVA integration</em>.</li>
+                    <li>Gateway URL: <code>https://gateway.aivacloud.net</code>. Enter the <strong>Client ID</strong> and <strong>API token</strong> issued by the AIVA owners. Prefer an API key/service account — a short-lived browser session token will expire.</li>
+                    <li>Set the sync interval (≥ 30 s), tick <em>Automatic background synchronisation</em>, <strong>Save</strong>, then <strong>Sync now</strong>. The pill must turn green.</li>
+                    <li>Map every site: <em>Data centres → Edit → AIVA site ID</em>, using the ID in the AIVA page URL <code>…/#/site/&lt;SITE_ID&gt;</code> (e.g. Salasala C <code>698ddae9d22c891da6bfee9e</code>, Primary Data Centre <code>676113d6dda5c31fed4b0470</code>). Alarms are matched by this ID and never mixed between sites.</li>
+                    <li>Come back here, select the site, and confirm <em>Last sync</em> keeps updating and alarms appear.</li>
+                  </ol>
+                </section>
+
+                <section class="alarm-guide-wide">
+                  <h3>If something looks wrong</h3>
+                  <ul>
+                    <li><strong>No alarms:</strong> press <em>Refresh alarms</em>, and check the pill is green and this site has synced. Alarms cleared in AIVA disappear from here automatically.</li>
+                    <li><strong>“This site has not synced yet” / No AIVA site ID mapped:</strong> an administrator must set this site's AIVA site ID under <em>Data centres → Edit</em> (or press Refresh once it is mapped).</li>
+                    <li><strong>401 / connection error:</strong> the stored AIVA token is invalid or expired — an administrator replaces it under <em>Settings → AIVA integration</em>.</li>
+                    <li><strong>No technician can be selected:</strong> no technician of this data centre is ONSITE right now. Ask one to sign in and set ONSITE, then assign.</li>
+                    <li><strong>Already shows a ticket number:</strong> that alarm is already ticketed — open the ticket instead of creating a duplicate.</li>
+                  </ul>
+                  <p class="side-hint">Safety: the AIVA token is encrypted on the server and never shown in the browser. This integration is read-only — NOC Desk never acknowledges, silences or changes anything inside AIVA. Manual fallback (admins): <em>Settings → Import AIVA JSON</em> with a <code>{"data":[…]}</code> alarm payload.</p>
+                </section>
+              </div>
+            </div>
+          </details>
+
           <div class="table-card">
             <div class="table-head">
               <h2>Active alarms</h2>

@@ -110,6 +110,10 @@ to the browser.
   already linked to a ticket is skipped.
 - Without a token, the alarm console shows a clear connection status instead of
   fake data. See [`AIVA-INTEGRATION.md`](AIVA-INTEGRATION.md) for mapping details.
+- Agents: the **Alarm console** opens with a built-in guide covering the daily
+  workflow (check connection, pick site, refresh, critical-first, assign an
+  ONSITE technician of that site), who may use it, the one-time admin AIVA
+  setup, and troubleshooting.
 
 ## Ticket workflow
 
