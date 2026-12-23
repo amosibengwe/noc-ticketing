@@ -1328,7 +1328,10 @@ function renderTicketSide(t) {
       })
     : [];
   const statusOptions = allowedStatuses.map((s) => `<option ${s === t.status ? 'selected' : ''}>${s}</option>`).join('');
-  const recent = (t.activity || []).slice(-6).reverse();
+  const recent = (t.activity || [])
+    .filter((a) => !['note', 'attachment'].includes(a.type))
+    .slice(-6)
+    .reverse();
 
   $('#tvSide').innerHTML = `
     <div class="side-group">
