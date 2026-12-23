@@ -2526,6 +2526,8 @@ function initEvents() {
   });
   $('#btnAccount').addEventListener('click', (e) => {
     e.stopPropagation();
+    $('#quickMenu').classList.add('hidden');
+    $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
     const menu = $('#accountMenu');
     menu.classList.toggle('hidden');
     $('#btnAccount').setAttribute('aria-expanded', menu.classList.contains('hidden') ? 'false' : 'true');
@@ -2539,6 +2541,8 @@ function initEvents() {
   $('#btnQuickAccount').addEventListener('click', openAccount);
   $('#btnMenuToggle').addEventListener('click', (e) => {
     e.stopPropagation();
+    $('#accountMenu').classList.add('hidden');
+    $('#btnAccount').setAttribute('aria-expanded', 'false');
     const menu = $('#quickMenu');
     menu.classList.toggle('hidden');
     $('#btnMenuToggle').setAttribute('aria-expanded', menu.classList.contains('hidden') ? 'false' : 'true');
@@ -2560,6 +2564,21 @@ function initEvents() {
     $('#btnAccount').setAttribute('aria-expanded', 'false');
     $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
   });
+
+  const closeTopbarMenusOnDesktop = window.matchMedia('(min-width: 721px)');
+  const handleTopbarBreakpoint = (event) => {
+    if (!event.matches) return;
+    $('#accountMenu').classList.add('hidden');
+    $('#quickMenu').classList.add('hidden');
+    $('#btnAccount').setAttribute('aria-expanded', 'false');
+    $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
+  };
+  if (closeTopbarMenusOnDesktop.addEventListener) {
+    closeTopbarMenusOnDesktop.addEventListener('change', handleTopbarBreakpoint);
+  } else {
+    closeTopbarMenusOnDesktop.addListener(handleTopbarBreakpoint);
+  }
+  handleTopbarBreakpoint(closeTopbarMenusOnDesktop);
   $('#btnAvailability').addEventListener('click', async () => {
     const next = isOnsite(S.user.availability) ? 'OFFSITE' : 'ONSITE';
     try {
