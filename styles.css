@@ -2162,7 +2162,13 @@ a.chip { text-decoration: none; }
 .pending-file button:hover { color: var(--p1); }
 
 /* Attachments inside conversation bubbles */
-.msg-attachment { display: block; margin-top: 6px; text-decoration: none; }
+.msg-attachment { display: block; margin-top: 6px; text-decoration: none; font-family: inherit; text-align: left; cursor: pointer; }
+.msg-attachment.image {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}
 .msg-attachment.image img {
   display: block;
   max-width: 240px;
@@ -2188,6 +2194,91 @@ a.chip { text-decoration: none; }
 .msg-attachment .ma-name { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg-attachment .ma-size { color: var(--faint); font-size: 10.5px; }
 .msg-attachment .ma-dl { color: var(--accent); font-size: 11px; white-space: nowrap; }
+.msg-attachment.doc { width: 100%; }
+
+.attachment-viewer-backdrop {
+  z-index: 120;
+  align-items: center;
+  padding: 3vh 2vw;
+  overflow: hidden;
+  background: rgba(3, 8, 18, .88);
+  backdrop-filter: blur(7px);
+}
+.attachment-viewer-shell {
+  position: relative;
+  width: min(1120px, 96vw);
+  height: min(92vh, 960px);
+  border: 1px solid rgba(255,255,255,.16);
+  border-radius: 14px;
+  overflow: hidden;
+  background: #080e19;
+  box-shadow: 0 24px 80px rgba(0,0,0,.5);
+}
+.attachment-viewer-toolbar {
+  position: absolute;
+  z-index: 2;
+  top: 12px;
+  right: 12px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.attachment-viewer-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #e8eef8;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.attachment-viewer-close,
+.attachment-viewer-delete {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid rgba(255,255,255,.2);
+  border-radius: 10px;
+  background: rgba(12,19,32,.88);
+  color: #fff;
+  cursor: pointer;
+  font-size: 23px;
+  line-height: 1;
+}
+.attachment-viewer-delete { color: #ff7b82; font-size: 17px; }
+.attachment-viewer-delete svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.attachment-viewer-close:hover { background: #27344a; }
+.attachment-viewer-delete:hover { background: rgba(160,35,48,.65); color: #fff; }
+.attachment-viewer-download {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid rgba(255,255,255,.2);
+  border-radius: 9px;
+  background: rgba(12,19,32,.88);
+  color: #fff;
+  text-decoration: none;
+  font-size: 12px;
+}
+.attachment-viewer-download:hover { background: #27344a; }
+.attachment-viewer-content {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 60px 18px 18px;
+  overflow: auto;
+  color: #e8eef8;
+}
+.attachment-viewer-content > img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.attachment-viewer-content > iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+.attachment-viewer-file { max-width: 460px; text-align: center; padding: 28px; }
+.attachment-viewer-file .ma-icon { display: block; color: var(--accent); font-size: 42px; margin-bottom: 12px; }
+.attachment-viewer-file strong { display: block; overflow-wrap: anywhere; }
+.attachment-viewer-file p { color: #aab6c8; font-size: 13px; }
 
 /* ---------- Reply box: + inside, flat hover, attach menu, camera ---------- */
 

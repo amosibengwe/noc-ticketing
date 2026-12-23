@@ -545,6 +545,20 @@ async function main() {
       !(reverseSenderNotifs.json?.items || []).some((n) =>
         n.type === 'reply' && n.body?.includes('Technician reply back')));
 
+    const adminChatMessage = 'Admin group conversation update';
+    const adminChat = await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: adminChatMessage }, amos);
+    const adminChatTechNotifs = await api('GET', '/api/notifications', undefined, techCookie);
+    const adminChatEngineerNotifs = await api('GET', '/api/notifications', undefined, eng);
+    const adminChatSenderNotifs = await api('GET', '/api/notifications', undefined, amos);
+    const adminChatUnrelatedNotifs = await api('GET', '/api/notifications', undefined, tech2);
+    check('admin chat message notifies other ticket participants with unread popup-compatible replies',
+      adminChat.status === 200
+        && [adminChatTechNotifs, adminChatEngineerNotifs].every((response) => response.json.items.some((n) =>
+          n.type === 'reply' && n.ticketId === ticket1Id && n.body?.includes(adminChatMessage) && !n.readAt)));
+    check('admin chat message excludes sender and unrelated ticket users',
+      !(adminChatSenderNotifs.json?.items || []).some((n) => n.type === 'reply' && n.body?.includes(adminChatMessage))
+        && !(adminChatUnrelatedNotifs.json?.items || []).some((n) => n.type === 'reply' && n.body?.includes(adminChatMessage)));
+
     check('technician unsubscribes',
       (await api('DELETE', `/api/tickets/${ticket1Id}/subscribe`, undefined, techCookie)).json.subscribed === false);
     check('customer cannot subscribe to a ticket',
@@ -624,6 +638,18 @@ async function main() {
     const tech2Fresh = (await api('POST', '/api/auth/login', { email: 'tina@test.local', password: 'ResetPass123!' })).cookie;
     check('other users without access cannot download it',
       (await fetch(`${BASE}/api/attachments/${attId}`, { headers: { cookie: tech2Fresh } })).status === 403);
+    check('another ticket operator cannot delete someone else’s attachment',
+      (await api('DELETE', `/api/attachments/${attId}`, undefined, eng)).status === 403);
+    const deleteOwnAttachment = await api('DELETE', `/api/attachments/${attId}`, undefined, uploadCookie);
+    check('uploader can permanently delete their attachment for everyone',
+      deleteOwnAttachment.status === 200
+        && !deleteOwnAttachment.json.activity.some((a) => (a.attachments || []).some((f) => f.id === attId))
+        && (await fetch(`${BASE}/api/attachments/${attId}`, { headers: { cookie: uploadCookie } })).status === 404);
+    const pdfId = batchActivity.attachments.find((f) => f.filename === 'evidence.pdf')?.id;
+    const adminDelete = await api('DELETE', `/api/attachments/${pdfId}`, undefined, amos);
+    check('administrator can permanently delete another user’s document',
+      Boolean(pdfId) && adminDelete.status === 200
+        && (await fetch(`${BASE}/api/attachments/${pdfId}`, { headers: { cookie: amos } })).status === 404);
     check('customers cannot upload attachments',
       (await uploadFile(cust, ticket1Id, 'x.txt', 'nope')).status === 403);
 

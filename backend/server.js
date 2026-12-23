@@ -179,6 +179,22 @@ function directReplyRecipient(ticketId, senderId, replyToActivityId) {
   return latest ? latest.actor_id : null;
 }
 
+function ticketConversationParticipants(ticketId, senderId) {
+  const ticket = db.prepare('SELECT created_by, assignee_id FROM tickets WHERE id = ?').get(ticketId);
+  const messageAuthors = db.prepare(
+    `SELECT DISTINCT actor_id AS user_id FROM ticket_activity
+     WHERE ticket_id = ? AND actor_id IS NOT NULL AND type IN ('note', 'attachment')`
+  ).all(ticketId).map((row) => row.user_id);
+  const subscribers = db.prepare('SELECT user_id FROM ticket_subscriptions WHERE ticket_id = ?').all(ticketId)
+    .map((row) => row.user_id);
+  return [...new Set([
+    ticket?.created_by,
+    ticket?.assignee_id,
+    ...messageAuthors,
+    ...subscribers,
+  ].filter((userId) => userId && userId !== senderId))];
+}
+
 function addActivity(ticketId, actor, type, text, message, {
   excludeNotificationUserIds = [], replyToActivityId = null, idempotencyKey = null, directReply = false,
 } = {}) {
@@ -199,13 +215,25 @@ function addActivity(ticketId, actor, type, text, message, {
   if (replyToActivityId || directReply) {
     const mentionedUsers = findMentionedUsers([text, message].filter(Boolean).join('\n'))
       .filter((u) => !actor || u.id !== actor.id);
+    const mentionedIds = new Set(mentionedUsers.map((u) => u.id));
     if (mentionedUsers.length) {
       const excerpt = String(message || text).trim();
       notify(mentionedUsers.map((u) => u.id), ticketId, 'mention',
         `You were mentioned in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
         `${actor ? actor.name : 'System'} mentioned you in ${ticket ? ticket.number : `ticket ${ticketId}`}: ${excerpt}`,
         activityId, null, idempotencyKey);
-    } else {
+    }
+
+    if (actor && ADMIN_ROLES.includes(actor.role)) {
+      const recipients = ticketConversationParticipants(ticketId, actor.id)
+        .filter((userId) => !mentionedIds.has(userId));
+      if (recipients.length) {
+        const preview = String(message || text).trim().slice(0, 160);
+        notify(recipients, ticketId, 'reply',
+          `${actor.name} sent a message in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
+          `${preview}${preview.length === 160 ? '…' : ''}`, activityId, null, idempotencyKey);
+      }
+    } else if (!mentionedUsers.length) {
       const recipientId = directReplyRecipient(ticketId, actor ? actor.id : null, replyToActivityId);
       if (recipientId) {
         const preview = String(message || text).trim().slice(0, 160);
@@ -315,7 +343,7 @@ function ticketPublic(row, { withActivity = false } = {}) {
       id: a.id, actorId: a.actor_id, actor: a.actor_name, role: a.actor_role || 'system',
       type: a.type, text: a.text, message: a.message, replyToActivityId: a.reply_to_activity_id || null, ts: a.created_at,
       attachments: attachments.filter((x) => x.activity_id === a.id)
-        .map((x) => ({ id: x.id, filename: x.filename, mime: x.mime, size: x.size })),
+        .map((x) => ({ id: x.id, filename: x.filename, mime: x.mime, size: x.size, uploadedBy: x.uploaded_by })),
     }));
   }
   return t;
@@ -1443,10 +1471,37 @@ app.get('/api/attachments/:id', requireAuth, (req, res) => {
   const filePath = path.join(UPLOAD_DIR, att.stored_name);
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File is missing on the server' });
 
-  const inline = INLINE_IMAGE_TYPES.has(att.mime);
+  const inline = INLINE_IMAGE_TYPES.has(att.mime) || att.mime === 'application/pdf';
   res.setHeader('Content-Type', inline ? att.mime : 'application/octet-stream');
   res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(att.filename)}`);
   fs.createReadStream(filePath).pipe(res);
+});
+
+app.delete('/api/attachments/:id', requireAuth, (req, res) => {
+  const attachment = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id);
+  if (!attachment) return res.status(404).json({ error: 'Attachment not found' });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(attachment.ticket_id);
+  if (!ticket || !canSeeTicket(req.user, ticket)) return res.status(403).json({ error: 'No access to this attachment' });
+  if (!isAdmin(req.user) && attachment.uploaded_by !== req.user.id) {
+    return res.status(403).json({ error: 'Only the uploader or an administrator can delete this attachment' });
+  }
+
+  const filePath = path.join(UPLOAD_DIR, attachment.stored_name);
+  if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  db.prepare('DELETE FROM attachments WHERE id = ?').run(attachment.id);
+  if (attachment.activity_id) {
+    const activity = db.prepare('SELECT type FROM ticket_activity WHERE id = ?').get(attachment.activity_id);
+    if (activity?.type === 'attachment') {
+      const remainingNames = db.prepare('SELECT filename FROM attachments WHERE activity_id = ? ORDER BY id')
+        .all(attachment.activity_id).map((row) => row.filename);
+      db.prepare('UPDATE ticket_activity SET text = ? WHERE id = ?')
+        .run(remainingNames.length ? `Attached evidence: ${remainingNames.join(', ')}` : 'Attachment removed', attachment.activity_id);
+    }
+  }
+  db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), ticket.id);
+  audit(actorRef(req.user), 'ticket.attachment.delete', 'ticket', ticket.id,
+    { attachmentId: attachment.id, filename: attachment.filename }, clientIp(req));
+  res.json(ticketPublic(getTicketRow(ticket.id), { withActivity: true }));
 });
 
 app.post('/api/tickets/:id/notify', requireAuth, (req, res) => {

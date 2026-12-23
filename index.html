@@ -959,6 +959,20 @@
     </div>
   </div>
 
+  <div class="modal-backdrop attachment-viewer-backdrop hidden" id="modalAttachmentViewer" role="dialog" aria-modal="true" aria-label="Attachment preview">
+    <div class="attachment-viewer-shell">
+      <div class="attachment-viewer-toolbar">
+        <span id="attachmentViewerTitle" class="attachment-viewer-title"></span>
+        <a id="btnDownloadViewedAttachment" class="attachment-viewer-download" href="#" download>Download</a>
+        <button id="btnDeleteViewedAttachment" class="attachment-viewer-delete hidden" type="button" aria-label="Permanently delete attachment" title="Permanently delete attachment">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 4v5m4-5v5" /></svg>
+        </button>
+        <button class="attachment-viewer-close" type="button" data-close="modalAttachmentViewer" aria-label="Close attachment">×</button>
+      </div>
+      <div id="attachmentViewerContent" class="attachment-viewer-content"></div>
+    </div>
+  </div>
+
   <div id="replyNotificationPopups" class="reply-notification-popups" aria-live="polite"></div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 

@@ -47,6 +47,7 @@ const S = {
   users: [],
   tickets: [],
   ticket: null,
+  viewingAttachment: null,
   alarms: [],
   alarmDcId: '',
   alarmSelection: new Set(),
@@ -357,6 +358,11 @@ function closeModal(id) {
   if (!modal) return;
   modal.classList.add('hidden');
   if (id === 'modalCamera') closeCamera();
+  if (id === 'modalAttachmentViewer') {
+    S.viewingAttachment = null;
+    $('#attachmentViewerContent').innerHTML = '';
+    $('#btnDownloadViewedAttachment').removeAttribute('href');
+  }
   if (!$('.modal-backdrop:not(.hidden)')) document.body.classList.remove('modal-open');
 }
 
@@ -1145,7 +1151,7 @@ function renderConversation(t) {
   // Only real messages are shown: replies and attachments. System events
   // (state changes, assignments, tags...) are kept in the database and the
   // live activity panel but are never displayed in the conversation.
-  const messages = (t.activity || []).filter((a) => a.type === 'note' || a.type === 'attachment');
+  const messages = (t.activity || []).filter((a) => a.type === 'note' || (a.type === 'attachment' && (a.attachments || []).length));
   $('#conversation').innerHTML = messages.length
     ? messages.map((a) => {
       const mine = a.actorId === meId;
@@ -1176,21 +1182,71 @@ function fmtFileSize(bytes) {
 }
 
 function renderAttachment(f) {
-  const url = `/api/attachments/${encodeURIComponent(f.id)}`;
   const isImage = /^image\/(png|jpeg|gif|webp)$/.test(f.mime || '');
+  const id = esc(f.id);
   if (isImage) {
-    return `<a class="msg-attachment image" href="${url}" target="_blank" rel="noopener">
-      <img src="${url}" alt="${esc(f.filename)}" loading="lazy" />
-      <span class="ma-name">${esc(f.filename)}</span></a>`;
+    return `<button class="msg-attachment image" type="button" data-view-attachment="${id}" aria-label="Open image ${esc(f.filename)}">
+      <img src="/api/attachments/${encodeURIComponent(f.id)}" alt="${esc(f.filename)}" loading="lazy" />
+      <span class="ma-name">${esc(f.filename)}</span></button>`;
   }
   const icon = /^image\//.test(f.mime || '') ? '▣' : /pdf/.test(f.mime || '') ? '◫' : '▤';
-  return `<a class="msg-attachment doc" href="${url}">
+  return `<button class="msg-attachment doc" type="button" data-view-attachment="${id}" aria-label="Open document ${esc(f.filename)}">
     <span class="ma-icon" aria-hidden="true">${icon}</span>
     <span class="ma-main">
       <span class="ma-name">${esc(f.filename)}</span>
       <span class="ma-size">${fmtFileSize(f.size)}</span>
     </span>
-    <span class="ma-dl">Download</span></a>`;
+    <span class="ma-dl">Open</span></button>`;
+}
+
+function canDeleteAttachment(file) {
+  return Boolean(file && S.user && (
+    file.uploadedBy === S.user.id || ['admin', 'super_admin'].includes(S.user.role)
+  ));
+}
+
+function openAttachmentViewer(attachmentId) {
+  const file = (S.ticket?.activity || []).flatMap((activity) => activity.attachments || [])
+    .find((attachment) => String(attachment.id) === String(attachmentId));
+  if (!file) return toast('This attachment is no longer available');
+
+  S.viewingAttachment = file;
+  const url = `/api/attachments/${encodeURIComponent(file.id)}`;
+  const isImage = /^image\/(png|jpeg|gif|webp)$/.test(file.mime || '');
+  const isPdf = file.mime === 'application/pdf';
+  $('#attachmentViewerTitle').textContent = file.filename;
+  $('#btnDownloadViewedAttachment').href = url;
+  $('#btnDownloadViewedAttachment').download = file.filename;
+  $('#btnDeleteViewedAttachment').classList.toggle('hidden', !canDeleteAttachment(file));
+
+  if (isImage) {
+    $('#attachmentViewerContent').innerHTML = `<img src="${url}" alt="${esc(file.filename)}" />`;
+  } else if (isPdf) {
+    $('#attachmentViewerContent').innerHTML = `<iframe src="${url}" title="${esc(file.filename)}"></iframe>`;
+  } else {
+    const icon = /^image\//.test(file.mime || '') ? '▣' : '▤';
+    $('#attachmentViewerContent').innerHTML = `<div class="attachment-viewer-file">
+      <span class="ma-icon" aria-hidden="true">${icon}</span>
+      <strong>${esc(file.filename)}</strong>
+      <p>${fmtFileSize(file.size)} · Preview is not available for this file type. Use Download to open it.</p>
+    </div>`;
+  }
+  openModal('modalAttachmentViewer');
+}
+
+async function deleteViewedAttachment() {
+  const file = S.viewingAttachment;
+  if (!file || !canDeleteAttachment(file)) return toast('Only the uploader or an administrator can delete this file');
+  if (!confirm(`Permanently delete "${file.filename}"? It will be removed for everyone on this ticket.`)) return;
+  try {
+    const updated = await api('DELETE', `/api/attachments/${encodeURIComponent(file.id)}`);
+    S.ticket = updated;
+    renderTicketView();
+    closeModal('modalAttachmentViewer');
+    toast('Attachment permanently deleted');
+  } catch (error) {
+    toast(error.message || 'Could not delete the attachment');
+  }
 }
 
 function renderPendingFiles() {
@@ -2650,6 +2706,11 @@ function initEvents() {
   });
 
   // Ticket page: conversation, composer, side panel
+  $('#conversation').addEventListener('click', (e) => {
+    const trigger = e.target.closest('[data-view-attachment]');
+    if (trigger) openAttachmentViewer(trigger.dataset.viewAttachment);
+  });
+  $('#btnDeleteViewedAttachment').addEventListener('click', deleteViewedAttachment);
   $('#btnBackToQueue').addEventListener('click', () => { stopTicketPoll(); navigate('tickets'); });
   $('#btnSendReply').addEventListener('click', sendReply);
   $('#btnAttach').addEventListener('click', (e) => {
