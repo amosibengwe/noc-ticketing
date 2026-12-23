@@ -530,6 +530,21 @@ async function main() {
       repeatDirectReply.status === 200 && repeatedNotifs.json.items.filter((n) =>
         n.type === 'reply' && n.body?.includes('Direct follow-up')).length === 1);
 
+    const reverseTarget = directReply.json.activity.find((a) => a.type === 'note' && a.text === 'Direct follow-up for this technician');
+    const reverseReply = await api('POST', `/api/tickets/${ticket1Id}/notes`, {
+      text: 'Technician reply back to the engineer', replyToActivityId: reverseTarget?.id,
+      idempotencyKey: 'reverse-direct-reply-verification-1',
+    }, techCookie);
+    const reverseRecipientNotifs = await api('GET', '/api/notifications', undefined, eng);
+    check('reply in the reverse direction creates an unread notification for the original sender',
+      reverseReply.status === 200 && reverseRecipientNotifs.json.items.some((n) =>
+        n.type === 'reply' && n.ticketId === ticket1Id && n.activityId
+        && n.body.includes('Technician reply back') && !n.readAt));
+    const reverseSenderNotifs = await api('GET', '/api/notifications', undefined, techCookie);
+    check('technician does not receive a notification for their own reverse reply',
+      !(reverseSenderNotifs.json?.items || []).some((n) =>
+        n.type === 'reply' && n.body?.includes('Technician reply back')));
+
     check('technician unsubscribes',
       (await api('DELETE', `/api/tickets/${ticket1Id}/subscribe`, undefined, techCookie)).json.subscribed === false);
     check('customer cannot subscribe to a ticket',
