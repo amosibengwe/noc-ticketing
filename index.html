@@ -194,6 +194,7 @@
 
                 <div id="composer" class="composer hidden">
                   <div id="pendingFiles" class="pending-files hidden"></div>
+                  <div id="replyTargetBar" class="reply-target-bar hidden"><span id="replyTargetText"></span><button type="button" id="btnClearReplyTarget" aria-label="Cancel direct reply">×</button></div>
                   <div class="reply-box">
                     <button class="composer-plus" id="btnAttach" type="button" title="Attach a file or use the camera" aria-label="Attach a file or use the camera">+</button>
                     <div id="attachMenu" class="attach-menu hidden">
@@ -931,6 +932,7 @@
     </div>
   </div>
 
+  <div id="replyNotificationPopups" class="reply-notification-popups" aria-live="polite"></div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>

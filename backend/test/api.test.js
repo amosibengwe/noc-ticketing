@@ -504,6 +504,32 @@ async function main() {
     const subscriberNotifs = await api('GET', '/api/notifications', undefined, techCookie);
     check('subscriber receives an update notification',
       subscriberNotifs.json.items.some((n) => n.type === 'ticket_activity'));
+
+    const targetMessage = detail.json.activity.find((a) => a.type === 'note' || a.type === 'attachment');
+    const directReply = await api('POST', `/api/tickets/${ticket1Id}/notes`, {
+      text: 'Direct follow-up for this technician', replyToActivityId: targetMessage?.id,
+      idempotencyKey: 'direct-reply-verification-1',
+    }, eng);
+    const directRecipientNotifs = await api('GET', '/api/notifications', undefined, techCookie);
+    check('explicit reply creates an unread reply notification for the direct recipient',
+      directReply.status === 200 && directRecipientNotifs.json.items.some((n) =>
+        n.type === 'reply' && n.activityId && n.ticketId === ticket1Id && n.body.includes('Direct follow-up'))
+        && directRecipientNotifs.json.items.some((n) => n.type === 'reply' && !n.readAt));
+    const directSenderNotifs = await api('GET', '/api/notifications', undefined, eng);
+    check('reply sender does not receive their own direct-reply notification',
+      !directSenderNotifs.json.items.some((n) => n.type === 'reply' && n.body?.includes('Direct follow-up')));
+    const otherTechnicianNotifs = await api('GET', '/api/notifications', undefined, tech2);
+    check('other conversation participant does not receive an unrelated direct reply',
+      !(otherTechnicianNotifs.json?.items || []).some((n) => n.type === 'reply' && n.body?.includes('Direct follow-up')));
+    const repeatDirectReply = await api('POST', `/api/tickets/${ticket1Id}/notes`, {
+      text: 'Direct follow-up for this technician', replyToActivityId: targetMessage?.id,
+      idempotencyKey: 'direct-reply-verification-1',
+    }, eng);
+    const repeatedNotifs = await api('GET', '/api/notifications', undefined, techCookie);
+    check('repeated direct replies are deduplicated by idempotency key',
+      repeatDirectReply.status === 200 && repeatedNotifs.json.items.filter((n) =>
+        n.type === 'reply' && n.body?.includes('Direct follow-up')).length === 1);
+
     check('technician unsubscribes',
       (await api('DELETE', `/api/tickets/${ticket1Id}/subscribe`, undefined, techCookie)).json.subscribed === false);
     check('customer cannot subscribe to a ticket',

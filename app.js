@@ -67,6 +67,11 @@ const S = {
   alarmAllDataCentres: false,
   view: 'dashboard',
   pollTimer: null,
+  notificationEventSource: null,
+  seenNotificationIds: new Set(),
+  notificationPopupQueue: [],
+  replyTargetActivityId: null,
+  replyTargetName: '',
   modalTechs: [],
   notifyTicket: null,
 };
@@ -245,6 +250,99 @@ function toast(message) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
 }
 
+function openNotificationFromPopup(notification) {
+  if (!notification) return;
+  if (!notification.readAt) {
+    api('POST', '/api/notifications/read', { ids: [notification.id] }).then(() => {
+      notification.readAt = new Date().toISOString();
+      S.notifications.unread = Math.max(0, (S.notifications.unread || 0) - 1);
+      S.me.unreadNotifications = S.notifications.unread;
+      renderTopbar();
+    }).catch(() => {});
+  }
+  if (notification.ticketId) {
+    selectTicket(notification.ticketId).then(() => {
+      if (!notification.activityId) return;
+      requestAnimationFrame(() => {
+        const target = document.querySelector(`[data-msg-id="${notification.activityId}"], [data-activity-id="${notification.activityId}"]`);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          target.classList.add('activity-target');
+          setTimeout(() => target.classList.remove('activity-target'), 2400);
+        }
+      });
+    });
+  }
+}
+
+function showReplyNotificationPopup(notification) {
+  const host = $('#replyNotificationPopups');
+  if (!host || !notification) return;
+  const el = document.createElement('div');
+  el.className = 'reply-notification-popup';
+  el.dataset.notificationId = String(notification.id);
+  el.innerHTML = `
+    <div><strong>${esc(notification.title)}</strong><p>${esc(notification.body || '')}</p></div>
+    <button type="button" class="popup-dismiss" aria-label="Dismiss notification">×</button>
+    <button type="button" class="btn ghost small popup-open" data-open-popup="${notification.id}">Open</button>`;
+  host.appendChild(el);
+  el.querySelector('.popup-dismiss').addEventListener('click', () => el.remove());
+  el.querySelector('[data-open-popup]').addEventListener('click', () => {
+    el.remove();
+    openNotificationFromPopup(notification);
+  });
+  setTimeout(() => el.remove(), 8000);
+}
+
+function syncIncomingNotifications(data, showPopups) {
+  const items = data.items || [];
+  S.notifications = data;
+  S.me.unreadNotifications = data.unread;
+  renderTopbar();
+  if (S.view === 'notifications') renderNotificationList();
+
+  if (showPopups) {
+    for (const item of items) {
+      if (!S.seenNotificationIds.has(item.id) && !item.readAt && item.type === 'reply') {
+        showReplyNotificationPopup(item);
+      }
+    }
+  }
+  for (const item of items) S.seenNotificationIds.add(item.id);
+}
+
+function startReplyNotifications() {
+  if (S.notificationEventSource) S.notificationEventSource.close();
+  api('GET', '/api/notifications').then((data) => {
+    syncIncomingNotifications(data, false);
+  }).catch(() => {});
+
+  const events = new EventSource('/api/notifications/stream', { withCredentials: true });
+  S.notificationEventSource = events;
+  events.addEventListener('notification', (event) => {
+    try {
+      const notification = JSON.parse(event.data);
+      if (S.seenNotificationIds.has(notification.id)) return;
+      S.seenNotificationIds.add(notification.id);
+      const existing = (S.notifications.items || []).filter((n) => n.id !== notification.id);
+      S.notifications.items = [notification, ...existing].slice(0, 50);
+      S.notifications.unread = (S.notifications.unread || 0) + (notification.readAt ? 0 : 1);
+      S.me.unreadNotifications = S.notifications.unread;
+      renderTopbar();
+      if (S.view === 'notifications') renderNotificationList();
+      showReplyNotificationPopup(notification);
+    } catch (_) { /* ignore malformed event */ }
+  });
+  events.onerror = () => { /* browser reconnects automatically */ };
+}
+
+function stopReplyNotifications() {
+  if (S.notificationEventSource) {
+    S.notificationEventSource.close();
+    S.notificationEventSource = null;
+  }
+}
+
 function openModal(id) {
   const modal = document.getElementById(id);
   if (!modal) return;
@@ -288,6 +386,7 @@ function showAuth() {
   $('#authView').classList.remove('hidden');
   $('#appView').classList.add('hidden');
   if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
+  stopReplyNotifications();
   S.me = null;
   S.user = null;
 }
@@ -411,6 +510,7 @@ async function enterApp(me) {
   if (!location.hash) history.replaceState({ view: 'dashboard' }, '', routeHash('dashboard'));
   await renderRouteFromLocation();
   startPolling();
+  startReplyNotifications();
 }
 
 async function logout() {
@@ -632,13 +732,10 @@ function startPolling() {
     if (!S.user) return;
     try {
       const n = await api('GET', '/api/notifications');
-      S.notifications = n;
-      S.me.unreadNotifications = n.unread;
-      renderTopbar();
-      if (S.view === 'notifications') renderNotificationList();
+      syncIncomingNotifications(n, true);
       if (S.view === 'alarms') await loadAlarms({ silent: true });
     } catch (_) { /* keep polling quiet */ }
-  }, 30000);
+  }, 10000);
 }
 
 /* ============================================================
@@ -1056,6 +1153,7 @@ function renderConversation(t) {
             </div>
             ${a.type === 'note' ? `<div class="msg-bubble">${esc(a.text)}</div>` : ''}
             ${files.map((f) => renderAttachment(f)).join('')}
+            ${!mine ? `<button type="button" class="reply-action" data-reply-to="${a.id}" data-reply-name="${esc(a.actor)}">Reply</button>` : ''}
           </div>
         </div>`;
     }).join('')
@@ -1343,9 +1441,22 @@ async function sendReply() {
   const files = [...S.pendingFiles];
   if (!text && !files.length) return toast('Write a reply or attach a file first');
   try {
+    const replyToActivityId = S.replyTargetActivityId;
+    if (text) {
+      S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, {
+        text,
+        replyToActivityId,
+        idempotencyKey: (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`).slice(0, 128),
+      });
+    }
     for (const file of files) {
       const form = new FormData();
       form.append('file', file);
+      if (!text && replyToActivityId) {
+        form.append('replyToActivityId', String(replyToActivityId));
+        form.append('directReply', 'true');
+      }
+      form.append('idempotencyKey', (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`).slice(0, 128));
       const res = await fetch(`/api/tickets/${S.ticket.id}/attachments`, {
         method: 'POST',
         credentials: 'same-origin',
@@ -1356,8 +1467,10 @@ async function sendReply() {
       if (!res.ok) throw new Error((data && data.error) || `Upload failed (${res.status})`);
       S.ticket = data;
     }
-    if (text) S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, { text });
     S.pendingFiles = [];
+    S.replyTargetActivityId = null;
+    S.replyTargetName = '';
+    $('#replyTargetBar')?.classList.add('hidden');
     $('#replyText').value = '';
     renderTicketView();
     toast(files.length ? 'Reply sent with attachment(s)' : 'Reply sent');
@@ -2477,6 +2590,20 @@ function initEvents() {
   });
   $('#replyText').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendReply(); }
+  });
+  $('#conversation').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-reply-to]');
+    if (!btn) return;
+    S.replyTargetActivityId = Number(btn.dataset.replyTo);
+    S.replyTargetName = btn.dataset.replyName || 'participant';
+    $('#replyTargetText').textContent = `Replying to ${S.replyTargetName}`;
+    $('#replyTargetBar').classList.remove('hidden');
+    $('#replyText').focus();
+  });
+  $('#btnClearReplyTarget').addEventListener('click', () => {
+    S.replyTargetActivityId = null;
+    S.replyTargetName = '';
+    $('#replyTargetBar').classList.add('hidden');
   });
 
   $('#view-ticket').addEventListener('click', async (e) => {

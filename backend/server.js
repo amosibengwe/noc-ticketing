@@ -35,7 +35,7 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
   );
   next();
 });
@@ -153,23 +153,65 @@ function actorRef(user) {
   return { id: user.id, name: user.name };
 }
 
-function addActivity(ticketId, actor, type, text, message, { excludeNotificationUserIds = [] } = {}) {
+const sseClients = new Map();
+
+function publishNotification(row) {
+  if (!row) return;
+  const payload = JSON.stringify({
+    id: row.id, ticketId: row.ticket_id, activityId: row.activity_id || null,
+    type: row.type, title: row.title, body: row.body, readAt: row.read_at, ts: row.created_at,
+  });
+  for (const res of sseClients.get(row.user_id) || []) {
+    try { res.write(`event: notification\ndata: ${payload}\n\n`); } catch (_) { /* client disconnected */ }
+  }
+}
+
+function directReplyRecipient(ticketId, senderId, replyToActivityId) {
+  if (replyToActivityId) {
+    const target = db.prepare('SELECT actor_id FROM ticket_activity WHERE id = ? AND ticket_id = ?').get(replyToActivityId, ticketId);
+    if (target && target.actor_id && target.actor_id !== senderId) return target.actor_id;
+  }
+  const latest = db.prepare(
+    `SELECT actor_id FROM ticket_activity
+     WHERE ticket_id = ? AND actor_id IS NOT NULL AND actor_id != ? AND type IN ('note', 'attachment')
+     ORDER BY id DESC LIMIT 1`
+  ).get(ticketId, senderId);
+  return latest ? latest.actor_id : null;
+}
+
+function addActivity(ticketId, actor, type, text, message, {
+  excludeNotificationUserIds = [], replyToActivityId = null, idempotencyKey = null, directReply = false,
+} = {}) {
+  if (idempotencyKey) {
+    const existing = db.prepare(
+      'SELECT id FROM ticket_activity WHERE ticket_id = ? AND idempotency_key = ?'
+    ).get(ticketId, idempotencyKey);
+    if (existing) return Number(existing.id);
+  }
   const result = db.prepare(
-    `INSERT INTO ticket_activity (ticket_id, actor_id, actor_name, type, text, message, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(ticketId, actor ? actor.id : null, actor ? actor.name : 'system', type, text, message || null, now());
+    `INSERT INTO ticket_activity (ticket_id, actor_id, actor_name, type, text, message, reply_to_activity_id, idempotency_key, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(ticketId, actor ? actor.id : null, actor ? actor.name : 'system', type, text, message || null,
+    replyToActivityId, idempotencyKey, now());
   const activityId = Number(result.lastInsertRowid);
 
-  // Live updates for everyone subscribed to the ticket (except the actor and
-  // recipients receiving a more specific mention/tag notification).
-  const mentionedUsers = findMentionedUsers([text, message].filter(Boolean).join('\n'))
-    .filter((u) => !actor || u.id !== actor.id);
-  const mentionIds = mentionedUsers.map((u) => u.id);
-  const excluded = new Set([actor ? actor.id : '', ...excludeNotificationUserIds, ...mentionIds]);
-  const subscribers = db.prepare('SELECT user_id FROM ticket_subscriptions WHERE ticket_id = ?').all(ticketId)
-    .map((s) => s.user_id).filter((id) => !excluded.has(id));
-  if (subscribers.length || mentionedUsers.length) {
-    const ticket = db.prepare('SELECT number FROM tickets WHERE id = ?').get(ticketId);
+  const ticket = db.prepare('SELECT number, title FROM tickets WHERE id = ?').get(ticketId);
+  if (replyToActivityId || directReply) {
+    const recipientId = directReplyRecipient(ticketId, actor ? actor.id : null, replyToActivityId);
+    if (recipientId) {
+      const preview = String(message || text).trim().slice(0, 160);
+      notify([recipientId], ticketId, 'reply',
+        `${actor ? actor.name : 'System'} replied in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
+        `${preview}${preview.length === 160 ? '…' : ''}`, activityId, null, idempotencyKey);
+    }
+  } else {
+    // Live updates for subscribers and recognized mentions, but never for an explicit direct reply.
+    const mentionedUsers = findMentionedUsers([text, message].filter(Boolean).join('\n'))
+      .filter((u) => !actor || u.id !== actor.id);
+    const mentionIds = mentionedUsers.map((u) => u.id);
+    const excluded = new Set([actor ? actor.id : '', ...excludeNotificationUserIds, ...mentionIds]);
+    const subscribers = db.prepare('SELECT user_id FROM ticket_subscriptions WHERE ticket_id = ?').all(ticketId)
+      .map((s) => s.user_id).filter((id) => !excluded.has(id));
     if (subscribers.length) {
       notify(subscribers, ticketId, 'ticket_activity',
         `Update: ${ticket ? ticket.number : ticketId}`,
@@ -184,13 +226,21 @@ function addActivity(ticketId, actor, type, text, message, { excludeNotification
   return activityId;
 }
 
-function notify(userIds, ticketId, type, title, body, activityId = null) {
+function notify(userIds, ticketId, type, title, body, activityId = null, extraIdempotencyKey = null, legacyIdempotencyKey = null) {
   const stmt = db.prepare(
-    `INSERT OR IGNORE INTO notifications (user_id, ticket_id, activity_id, type, title, body, read_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`
+    `INSERT OR IGNORE INTO notifications (user_id, ticket_id, activity_id, type, title, body, idempotency_key, read_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`
   );
+  const key = legacyIdempotencyKey || extraIdempotencyKey;
   for (const userId of [...new Set(userIds.filter(Boolean))]) {
-    stmt.run(userId, ticketId == null ? null : ticketId, activityId, type, title, body || null, now());
+    const changes = stmt.run(userId, ticketId == null ? null : ticketId, activityId,
+      type, title, body || null, key, now()).changes;
+    if (changes) {
+      const row = activityId
+        ? db.prepare('SELECT * FROM notifications WHERE user_id = ? AND activity_id = ?').get(userId, activityId)
+        : db.prepare('SELECT * FROM notifications WHERE user_id = ? AND type = ? ORDER BY id DESC LIMIT 1').get(userId, type);
+      publishNotification(row);
+    }
   }
 }
 
@@ -253,7 +303,7 @@ function ticketPublic(row, { withActivity = false } = {}) {
        WHERE ta.ticket_id = ? ORDER BY ta.id`
     ).all(row.id).map((a) => ({
       id: a.id, actorId: a.actor_id, actor: a.actor_name, role: a.actor_role || 'system',
-      type: a.type, text: a.text, message: a.message, ts: a.created_at,
+      type: a.type, text: a.text, message: a.message, replyToActivityId: a.reply_to_activity_id || null, ts: a.created_at,
       attachments: attachments.filter((x) => x.activity_id === a.id)
         .map((x) => ({ id: x.id, filename: x.filename, mime: x.mime, size: x.size })),
     }));
@@ -1279,9 +1329,16 @@ app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
   // Management may comment on any ticket they can read; everyone else must be able to work on it.
   const mayComment = canWorkOnTicket(req.user, t) || (req.user.role === 'management' && canSeeTicket(req.user, t));
   if (!mayComment) return res.status(403).json({ error: 'No access to this ticket' });
-  const text = String((req.body || {}).text || '').trim();
+  const body = req.body || {};
+  const text = String(body.text || '').trim();
   if (!text) return res.status(400).json({ error: 'Note text is required' });
-  addActivity(t.id, req.user, 'note', text);
+  const replyToActivityId = body.replyToActivityId ? Number(body.replyToActivityId) : null;
+  const idempotencyKey = String(body.idempotencyKey || req.headers['idempotency-key'] || '').slice(0, 128) || null;
+  addActivity(t.id, req.user, 'note', text, null, {
+    replyToActivityId,
+    idempotencyKey,
+    directReply: Boolean(replyToActivityId),
+  });
   db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), t.id);
   res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
 });
@@ -1330,7 +1387,13 @@ function saveTicketAttachments(ticket, user, files, req, res) {
     for (const item of storedFiles) fs.writeFileSync(path.join(UPLOAD_DIR, item.storedName), item.file.buffer, { flag: 'wx', mode: 0o600 });
     tx(() => {
       const names = storedFiles.map((item) => item.file.originalname);
-      const activityId = addActivity(ticket.id, user, 'attachment', `Attached evidence: ${names.join(', ')}`);
+      const replyToActivityId = req.body?.replyToActivityId ? Number(req.body.replyToActivityId) : null;
+      const idempotencyKey = String(req.body?.idempotencyKey || req.headers['idempotency-key'] || '').slice(0, 128) || null;
+      const activityId = addActivity(ticket.id, user, 'attachment', `Attached evidence: ${names.join(', ')}`, null, {
+        replyToActivityId,
+        idempotencyKey,
+        directReply: Boolean(req.body?.directReply) || Boolean(replyToActivityId),
+      });
       const insert = db.prepare(
         `INSERT INTO attachments (id, ticket_id, activity_id, filename, mime, size, stored_name, uploaded_by, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1699,6 +1762,28 @@ app.get('/api/audit', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
     id: r.id, actorId: r.actor_id, actor: r.actor_name, action: r.action,
     entity: r.entity, entityId: r.entity_id, details: r.details, ip: r.ip, ts: r.created_at,
   })));
+});
+
+app.get('/api/notifications/stream', requireAuth, (req, res) => {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+  const set = sseClients.get(req.user.id) || new Set();
+  set.add(res);
+  sseClients.set(req.user.id, set);
+
+  const heartbeat = setInterval(() => {
+    try { res.write(': heartbeat\n\n'); } catch (_) { /* disconnected */ }
+  }, 25000);
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    set.delete(res);
+    if (!set.size) sseClients.delete(req.user.id);
+  });
 });
 
 app.get('/api/notifications', requireAuth, (req, res) => {

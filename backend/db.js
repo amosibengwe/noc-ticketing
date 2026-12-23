@@ -526,10 +526,19 @@ migrateTicketStates();
 // column preserves existing notifications; the partial unique index prevents
 // duplicate delivery to a user for one activity event.
 function migrateNotificationActivity() {
-  const cols = db.prepare('PRAGMA table_info(notifications)').all().map((c) => c.name);
-  if (!cols.includes('activity_id')) db.exec('ALTER TABLE notifications ADD COLUMN activity_id INTEGER');
+  const notificationCols = db.prepare('PRAGMA table_info(notifications)').all().map((c) => c.name);
+  if (!notificationCols.includes('activity_id')) db.exec('ALTER TABLE notifications ADD COLUMN activity_id INTEGER');
+  if (!notificationCols.includes('idempotency_key')) db.exec('ALTER TABLE notifications ADD COLUMN idempotency_key TEXT');
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_activity_recipient
            ON notifications(user_id, activity_id) WHERE activity_id IS NOT NULL`);
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_idempotency_recipient
+           ON notifications(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`);
+
+  const activityCols = db.prepare('PRAGMA table_info(ticket_activity)').all().map((c) => c.name);
+  if (!activityCols.includes('reply_to_activity_id')) db.exec('ALTER TABLE ticket_activity ADD COLUMN reply_to_activity_id INTEGER');
+  if (!activityCols.includes('idempotency_key')) db.exec('ALTER TABLE ticket_activity ADD COLUMN idempotency_key TEXT');
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_activity_idempotency
+           ON ticket_activity(ticket_id, idempotency_key) WHERE idempotency_key IS NOT NULL`);
 }
 
 migrateNotificationActivity();
