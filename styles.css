@@ -297,6 +297,29 @@ button { cursor: pointer; }
   min-width: 880px;
 }
 
+.ticket-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+.ticket-table th.sortable:hover,
+.ticket-table th.sortable.sort-active {
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.08);
+}
+.ticket-table th.sortable:focus-visible {
+  outline: 2px solid rgba(56, 189, 248, 0.55);
+  outline-offset: -2px;
+}
+.sort-ind {
+  display: inline-block;
+  min-width: 12px;
+  margin-left: 3px;
+  color: var(--accent);
+  font-size: 9px;
+  vertical-align: 1px;
+}
+
 .ticket-table th {
   text-align: left;
   font-size: 11px;

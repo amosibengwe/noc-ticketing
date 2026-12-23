@@ -68,6 +68,7 @@ const S = {
   audit: [],
   notifications: { unread: 0, items: [] },
   filters: { search: '', status: '', severity: '', site: '', assignee: '' },
+  sort: { key: 'created', dir: 'desc' },
   userFilters: { search: '', role: '', dc: '', status: '', page: 1, pageSize: 8 },
   view: 'dashboard',
   pollTimer: null,
@@ -726,8 +727,43 @@ async function loadTickets() {
   renderTicketTable();
 }
 
+const SEV_RANK = { P1: 0, P2: 1, P3: 2, P4: 3 };
+
+function sortedTickets(rows) {
+  const { key, dir } = S.sort;
+  const mul = dir === 'asc' ? 1 : -1;
+  const value = (t) => {
+    switch (key) {
+      case 'number': return t.number;
+      case 'sev': return SEV_RANK[t.severity] ?? 9;
+      case 'title': return (t.title || '').toLowerCase();
+      case 'dc': return (t.dataCentreName || '').toLowerCase();
+      case 'status': return STATUS_RANK[t.status] ?? 9;
+      case 'assignee': return (t.assigneeName || 'zzzz').toLowerCase();
+      case 'sla': {
+        const s = slaInfo(t);
+        return s.due ?? (t.resolvedAt ? new Date(t.resolvedAt).getTime() : Number.MAX_SAFE_INTEGER);
+      }
+      default: return new Date(t.createdAt).getTime();
+    }
+  };
+  return [...rows].sort((a, b) => {
+    const va = value(a), vb = value(b);
+    if (va < vb) return -1 * mul;
+    if (va > vb) return 1 * mul;
+    return new Date(b.createdAt) - new Date(a.createdAt);
+  });
+}
+
 function renderTicketTable() {
-  const rows = S.tickets;
+  document.querySelectorAll('.ticket-table thead [data-sort]').forEach((th) => {
+    const active = th.dataset.sort === S.sort.key;
+    th.classList.toggle('sort-active', active);
+    const ind = th.querySelector('.sort-ind');
+    if (ind) ind.textContent = active ? (S.sort.dir === 'asc' ? '▲' : '▼') : '';
+  });
+
+  const rows = sortedTickets(S.tickets);
   const breached = rows.filter((t) => slaInfo(t).overdue).length;
   $('#queueCount').textContent = `${rows.length} ticket${rows.length === 1 ? '' : 's'}${breached ? ` · ${breached} breached` : ''}`;
 
@@ -764,10 +800,15 @@ function renderTicketTable() {
   // assignee filter options from loaded tickets
   const sel = $('#filterAssignee');
   const current = sel.value;
-  const names = [...new Set(rows.map((t) => t.assigneeName).filter(Boolean))].sort();
+  const assignees = new Map();
+  rows.forEach((t) => (t.assignees || []).forEach((a) => assignees.set(a.id, a.name)));
+  if (!assignees.size && rows.some((t) => t.assigneeId && t.assigneeName)) {
+    rows.forEach((t) => { if (t.assigneeId && t.assigneeName) assignees.set(t.assigneeId, t.assigneeName); });
+  }
   sel.innerHTML = '<option value="">All assignees</option>' +
-    names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
-  sel.value = current;
+    [...assignees.entries()].sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+  sel.value = assignees.has(current) ? current : '';
 }
 
 let ticketPollTimer = null;
@@ -2048,6 +2089,21 @@ function initEvents() {
   $('#btnClearEmpty').addEventListener('click', () => $('#btnClearFilters').click());
 
   // Ticket table + detail
+  document.querySelectorAll('.ticket-table thead [data-sort]').forEach((th) => {
+    th.setAttribute('role', 'button');
+    th.setAttribute('tabindex', '0');
+    const toggleSort = () => {
+      const key = th.dataset.sort;
+      if (S.sort.key === key) S.sort.dir = S.sort.dir === 'asc' ? 'desc' : 'asc';
+      else S.sort = { key, dir: 'asc' };
+      renderTicketTable();
+    };
+    th.addEventListener('click', toggleSort);
+    th.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleSort(); }
+    });
+  });
+
   $('#ticketRows').addEventListener('click', (e) => {
     const row = e.target.closest('tr[data-id]');
     if (row) selectTicket(Number(row.dataset.id));

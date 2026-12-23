@@ -268,6 +268,16 @@ async function main() {
 
     const engClose = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, eng);
     check('engineer closes the ticket', engClose.json.status === 'Closed');
+
+    const techAll = await api('GET', '/api/tickets', undefined, tech1);
+    check('technician All statuses means no status filter', techAll.status === 200 && techAll.json.some((t) => t.id === ticket1Id));
+    for (const status of ['Open', 'Pending close', 'Pending reminder', 'Closed']) {
+      const filtered = await api('GET', `/api/tickets?status=${encodeURIComponent(status)}`, undefined, tech1);
+      const expected = status === 'Closed' ? 1 : 0;
+      check(`technician ${status} filter is assigned-ticket scoped`,
+        filtered.status === 200 && filtered.json.length === expected && filtered.json.every((t) => t.assignees?.some((a) => a.id === tech1Id)));
+    }
+
     const history = await api('GET', `/api/tickets/${ticket1Id}`, undefined, amos);
     check('full activity history is recorded',
       history.json.activity.length >= 5

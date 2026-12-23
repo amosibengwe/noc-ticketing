@@ -240,7 +240,7 @@ function ticketScopeClause(user, alias = 't') {
     return { sql: `${alias}.data_centre_id IN (${ids.map(() => '?').join(',')})`, params: ids };
   }
   if (user.role === 'technician') {
-    return { sql: `${alias}.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = ${alias}.id AND ta.user_id = ?)`, params: [user.id, user.id] };
+    return { sql: `(${alias}.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = ${alias}.id AND ta.user_id = ?))`, params: [user.id, user.id] };
   }
   // Customer / Client: no ticket access yet.
   return { sql: '1=0', params: [] };
@@ -857,7 +857,11 @@ app.get('/api/tickets', requireAuth, (req, res) => {
   const where = [scope.sql];
   const params = [...scope.params];
 
-  if (status) { where.push('t.status = ?'); params.push(status); }
+  if (status) {
+    if (!STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status' });
+    where.push('t.status = ?');
+    params.push(status);
+  }
   if (severity) { where.push('t.severity = ?'); params.push(severity); }
   if (dataCentreId) { where.push('t.data_centre_id = ?'); params.push(dataCentreId); }
   if (assigneeId) { where.push(`(t.assignee_id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = t.id AND ta.user_id = ?))`); params.push(assigneeId, assigneeId); }
