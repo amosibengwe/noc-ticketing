@@ -70,14 +70,41 @@
       </div>
       <div class="topbar-actions">
         <button class="on-shift on-shift-btn hidden" id="btnAvailability" type="button" title="Change your availability"></button>
-        <button class="btn ghost notif-btn" id="btnNotifications" type="button" title="Notifications" aria-label="Notifications">
-          <span aria-hidden="true">✉</span><span id="notifCount" class="notif-count hidden">0</span>
+
+        <div class="desktop-topbar-actions">
+          <button class="btn ghost notif-btn" id="btnNotifications" type="button" title="Notifications" aria-label="Notifications">
+            <span aria-hidden="true">✉</span><span id="notifCount" class="notif-count hidden">0</span>
+          </button>
+          <button class="btn ghost theme-toggle" id="btnTheme" type="button" aria-label="Switch theme" title="Switch theme">
+            <span id="themeIcon" aria-hidden="true">☾</span>
+          </button>
+        </div>
+
+        <div class="account-wrap">
+          <button class="user-chip account-trigger" id="btnAccount" type="button" aria-haspopup="menu" aria-expanded="false">
+            <span id="userChip"></span>
+          </button>
+          <div id="accountMenu" class="account-menu hidden" role="menu">
+            <div class="account-menu-user">
+              <span class="user-avatar" id="accountAvatar" aria-hidden="true"></span>
+              <span><strong id="accountName"></strong><small id="accountRole"></small></span>
+            </div>
+            <button type="button" id="btnAccountSettings" role="menuitem">Account settings</button>
+            <button type="button" id="btnLogout" role="menuitem">Sign out</button>
+          </div>
+        </div>
+
+        <button class="menu-toggle" id="btnMenuToggle" type="button" aria-label="Open quick menu" aria-expanded="false" title="Quick menu">
+          <span></span><span></span><span></span>
         </button>
-        <button class="btn ghost theme-toggle" id="btnTheme" type="button" aria-label="Switch theme" title="Switch theme">
-          <span id="themeIcon" aria-hidden="true">☾</span>
-        </button>
-        <span class="user-chip" id="userChip"></span>
-        <button class="btn ghost" id="btnLogout" type="button">Sign out</button>
+        <div id="quickMenu" class="quick-menu hidden" role="menu">
+          <button type="button" id="btnQuickNotifications" role="menuitem"><span aria-hidden="true">✉</span> Notifications <b id="quickNotifCount" class="quick-menu-count hidden">0</b></button>
+          <button type="button" id="btnQuickTheme" role="menuitem"><span id="quickThemeIcon" aria-hidden="true">☾</span> Switch theme</button>
+          <div class="quick-menu-divider"></div>
+          <div class="quick-menu-user"><strong id="quickUserName"></strong><small id="quickUserRole"></small></div>
+          <button type="button" id="btnQuickAccount" role="menuitem">Account settings</button>
+          <button type="button" id="btnQuickLogout" role="menuitem">Sign out</button>
+        </div>
       </div>
     </header>
 

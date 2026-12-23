@@ -1225,6 +1225,71 @@ button { cursor: pointer; }
 }
 .user-chip .user-avatar { width: 24px; height: 24px; font-size: 11px; }
 .user-chip strong { color: var(--text); font-weight: 600; }
+.desktop-topbar-actions { display: inline-flex; align-items: center; gap: 9px; }
+.account-wrap { position: relative; }
+.account-trigger { cursor: pointer; border: 1px solid var(--line); }
+.account-trigger:hover { border-color: var(--accent); }
+#userChip { display: inline-flex; align-items: center; gap: 8px; }
+.account-menu,
+.quick-menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 80;
+  min-width: 220px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  padding: 7px;
+}
+.account-menu-user,
+.quick-menu-user {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px 10px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 5px;
+}
+.account-menu-user strong,
+.quick-menu-user strong { display: block; color: var(--text); font-size: 12.5px; }
+.account-menu-user small,
+.quick-menu-user small { display: block; color: var(--muted); font-size: 10.5px; margin-top: 2px; }
+.account-menu button,
+.quick-menu button {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  border-radius: 8px;
+  padding: 9px 10px;
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.account-menu button:hover,
+.quick-menu button:hover { background: var(--panel-3); }
+.account-menu button:last-child,
+.quick-menu button:last-child { color: var(--p1); }
+.menu-toggle {
+  display: none;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--panel-2);
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+}
+.menu-toggle span { display: block; width: 17px; height: 2px; border-radius: 2px; background: var(--text); }
+.quick-menu button { display: flex; align-items: center; gap: 9px; }
+.quick-menu button span { width: 16px; color: var(--accent); text-align: center; }
+.quick-menu-divider { height: 1px; background: var(--line); margin: 5px 3px; }
+.quick-menu-count { margin-left: auto; min-width: 18px; height: 18px; display: inline-grid; place-items: center; border-radius: 999px; background: var(--p1); color: #fff; font-size: 10px; }
 
 .notif-btn { position: relative; padding: 8px 12px; }
 .notif-count {
@@ -1618,8 +1683,13 @@ button { cursor: pointer; }
 @media (max-width: 720px) {
   .settings-grid { grid-template-columns: 1fr; }
   .detail-controls .row { grid-template-columns: 1fr; }
-  .topbar-actions { width: 100%; justify-content: flex-start; }
-  .user-chip { display: none; }
+  .topbar { padding: 10px 12px; }
+  .topbar-actions { width: auto; margin-left: auto; justify-content: flex-end; flex-wrap: nowrap; }
+  .topbar-actions > .on-shift { display: none !important; }
+  .desktop-topbar-actions,
+  .account-wrap { display: none; }
+  .menu-toggle { display: inline-flex; }
+  .quick-menu { position: fixed; top: 62px; right: 12px; min-width: 230px; }
 }
 
 /* ---------- Globotech logo ---------- */

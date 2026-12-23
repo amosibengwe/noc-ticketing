@@ -543,6 +543,11 @@ function renderTopbar() {
   $('#userChip').innerHTML = `
     <span class="user-avatar" aria-hidden="true">${esc(initials(u.name))}</span>
     <span><strong>${esc(u.name)}</strong> · ${esc(ROLE_LABELS[u.role] || u.role)}</span>`;
+  $('#accountAvatar').textContent = initials(u.name);
+  $('#accountName').textContent = u.name;
+  $('#accountRole').textContent = ROLE_LABELS[u.role] || u.role;
+  $('#quickUserName').textContent = u.name;
+  $('#quickUserRole').textContent = ROLE_LABELS[u.role] || u.role;
 
   const avail = $('#btnAvailability');
   if (u.role === 'technician') {
@@ -558,6 +563,9 @@ function renderTopbar() {
   const count = S.me.unreadNotifications || 0;
   $('#notifCount').textContent = count;
   $('#notifCount').classList.toggle('hidden', count === 0);
+  $('#quickNotifCount').textContent = count;
+  $('#quickNotifCount').classList.toggle('hidden', count === 0);
+  $('#quickThemeIcon').textContent = document.documentElement.dataset.theme === 'light' ? '☀' : '☾';
 }
 
 const NAV_ITEMS = () => {
@@ -2500,10 +2508,57 @@ function initEvents() {
 
   // Topbar
   $('#btnLogout').addEventListener('click', logout);
+  $('#btnQuickLogout').addEventListener('click', logout);
   $('#btnNotifications').addEventListener('click', () => navigate('notifications'));
+  $('#btnQuickNotifications').addEventListener('click', () => {
+    $('#quickMenu').classList.add('hidden');
+    $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
+    navigate('notifications');
+  });
   $('#btnTheme').addEventListener('click', () => {
     const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
     applyTheme(next);
+  });
+  $('#btnQuickTheme').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    applyTheme(next);
+    renderTopbar();
+  });
+  $('#btnAccount').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('#accountMenu');
+    menu.classList.toggle('hidden');
+    $('#btnAccount').setAttribute('aria-expanded', menu.classList.contains('hidden') ? 'false' : 'true');
+  });
+  const openAccount = () => {
+    $('#quickMenu').classList.add('hidden');
+    $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
+    navigate('settings');
+  };
+  $('#btnAccountSettings').addEventListener('click', openAccount);
+  $('#btnQuickAccount').addEventListener('click', openAccount);
+  $('#btnMenuToggle').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('#quickMenu');
+    menu.classList.toggle('hidden');
+    $('#btnMenuToggle').setAttribute('aria-expanded', menu.classList.contains('hidden') ? 'false' : 'true');
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.account-wrap')) {
+      $('#accountMenu').classList.add('hidden');
+      $('#btnAccount').setAttribute('aria-expanded', 'false');
+    }
+    if (!e.target.closest('#btnMenuToggle') && !e.target.closest('#quickMenu')) {
+      $('#quickMenu').classList.add('hidden');
+      $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    $('#accountMenu').classList.add('hidden');
+    $('#quickMenu').classList.add('hidden');
+    $('#btnAccount').setAttribute('aria-expanded', 'false');
+    $('#btnMenuToggle').setAttribute('aria-expanded', 'false');
   });
   $('#btnAvailability').addEventListener('click', async () => {
     const next = isOnsite(S.user.availability) ? 'OFFSITE' : 'ONSITE';
