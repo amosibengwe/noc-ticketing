@@ -13,6 +13,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 
 const PORT = 8899;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -248,11 +249,11 @@ async function main() {
     check('other technician cannot open it directly', (await api('GET', `/api/tickets/${ticket1Id}`, undefined, tech2)).status === 403);
 
     console.log('\n[8] Technician ticket workflow and conversation notifications');
-    check('moving to Pending close without resolution details is rejected',
-      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close' }, tech1)).status === 400);
-    const closeRequest = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close', resolutionNotes: 'Bypass cleared, UPS back online' }, tech1);
-    check('technician requests Pending close without changing Open status',
-      closeRequest.json.status === 'Open' && closeRequest.json.closeRequestPending && !closeRequest.json.resolvedAt);
+    check('creator cannot set Pending close directly without a technician request',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close' }, eng)).status === 409);
+    const closeRequest = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close' }, tech1);
+    check('technician requests Pending close from the ticket page without a hidden resolution field',
+      closeRequest.status === 200 && closeRequest.json.status === 'Open' && closeRequest.json.closeRequestPending && !closeRequest.json.resolvedAt);
     check('technician cannot close before creator review',
       (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, tech1)).status === 409);
     check('creator cannot skip the technician Pending close request',
@@ -260,10 +261,16 @@ async function main() {
     const creatorNotifications = await api('GET', '/api/notifications', undefined, eng);
     const firstReview = creatorNotifications.json.items.find((n) => n.ticketId === ticket1Id && n.type === 'ticket_review');
     check('creator receives a closure-review notification', Boolean(firstReview && !firstReview.readAt));
+    const readAll = await api('POST', '/api/notifications/read', { all: true }, eng);
+    const afterReadAll = await api('GET', `/api/tickets/${ticket1Id}`, undefined, eng);
+    check('marking all notifications read does not promote a closure review without viewing the ticket',
+      readAll.status === 200 && afterReadAll.json.status === 'Open' && afterReadAll.json.closeRequestPending);
     const reviewOpened = await api('POST', '/api/notifications/read', { ids: [firstReview.id] }, eng);
+    const reviewViewed = await api('POST', '/api/notifications/read-conversation', { ticketId: ticket1Id }, eng);
     const promoted = await api('GET', `/api/tickets/${ticket1Id}`, undefined, eng);
-    check('opening the review notification promotes the request to Pending close',
-      reviewOpened.status === 200 && promoted.json.status === 'Pending close' && !promoted.json.closeRequestPending);
+    check('opening the review notification and viewing the ticket promotes the request to Pending close',
+      reviewOpened.status === 200 && reviewViewed.status === 200 && reviewViewed.json.closureReviewPromoted === true
+      && promoted.json.status === 'Pending close' && !promoted.json.closeRequestPending);
     check('a different administrator cannot approve the creator\'s closure review',
       (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, amos)).status === 403);
     check('technician can reopen a reviewed Pending close ticket',
@@ -305,6 +312,8 @@ async function main() {
       reminder.json.status === 'Pending reminder' && Boolean(reminder.json.pendingUntil));
     const reminderEdit = await api('PATCH', `/api/tickets/${ticket1Id}`, { pendingUntil: '2030-01-01T10:00:00.000Z' }, eng);
     check('the reminder time can be updated on its own', reminderEdit.json.pendingUntil === '2030-01-01T10:00:00.000Z');
+    check('creator cannot skip the technician request by moving Pending reminder to Pending close',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close' }, eng)).status === 409);
     check('technician can return Pending reminder to Open unchanged',
       (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Open' }, tech1)).json.status === 'Open');
 
@@ -312,13 +321,70 @@ async function main() {
     const finalReviewList = await api('GET', '/api/notifications', undefined, eng);
     const finalReview = finalReviewList.json.items.find((n) => n.ticketId === ticket1Id && n.type === 'ticket_review' && !n.readAt);
     const finalReviewOpened = await api('POST', '/api/notifications/read', { ids: [finalReview.id] }, eng);
+    const finalReviewViewed = await api('POST', '/api/notifications/read-conversation', { ticketId: ticket1Id }, eng);
     const finalPendingClose = await api('GET', `/api/tickets/${ticket1Id}`, undefined, eng);
     check('creator review opens a second closure request after Pending reminder',
-      finalRequest.json.closeRequestPending && finalReviewOpened.status === 200 && finalPendingClose.json.status === 'Pending close');
+      finalRequest.json.closeRequestPending && finalReviewOpened.status === 200
+      && finalReviewViewed.json.closureReviewPromoted === true && finalPendingClose.json.status === 'Pending close');
     const engClose = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, eng);
     const closedNotice = await api('GET', '/api/notifications', undefined, tech1);
     check('ticket creator closes after review and notifies the assigned technician',
       engClose.json.status === 'Closed' && closedNotice.json.items.some((n) => n.ticketId === ticket1Id && n.type === 'ticket_closed' && !n.readAt));
+
+    // Existing/migrated tickets can lack tickets.created_by; the actor on their
+    // creation/assignment activity is still the reviewer. Also cover a pair where
+    // a different administrator assigns the technician, and a second technician.
+    await api('POST', '/api/users/me/shift', { shift: 'ONSITE' }, tech2);
+    const legacyOwnerTicket = await api('POST', '/api/tickets', {
+      title: 'Migrated ticket with activity-only owner', system: 'GEN-02', dataCentreId: betaId,
+      severity: 'P2', description: 'Existing row without created_by', assigneeIds: [tech2Id],
+    }, msangi);
+    const legacyTicketId = legacyOwnerTicket.json.id;
+    const testDb = new DatabaseSync(path.join(DATA_DIR, 'noc-desk.db'));
+    testDb.prepare('UPDATE tickets SET created_by = NULL WHERE id = ?').run(legacyTicketId);
+    testDb.close();
+    const legacyRequest = await api('PATCH', `/api/tickets/${legacyTicketId}`, { status: 'Pending close' }, tech2);
+    const legacyReviewList = await api('GET', '/api/notifications', undefined, msangi);
+    const legacyReview = legacyReviewList.json.items.find((n) => n.ticketId === legacyTicketId && n.type === 'ticket_review' && !n.readAt);
+    check('ticket with null created_by resolves its creator from activity and notifies the creator',
+      legacyRequest.json.closeRequestPending && Boolean(legacyReview));
+    const legacyDetail = await api('GET', `/api/tickets/${legacyTicketId}`, undefined, msangi);
+    check('ticket detail exposes the resolved creator for UI ownership',
+      legacyDetail.json.createdBy === msangiLogin.json.user.id && legacyDetail.json.createdByName === 'Msangi');
+    await api('POST', '/api/notifications/read', { ids: [legacyReview.id] }, msangi);
+    const legacyViewed = await api('POST', '/api/notifications/read-conversation', { ticketId: legacyTicketId }, msangi);
+    const legacyPending = await api('GET', `/api/tickets/${legacyTicketId}`, undefined, msangi);
+    check('creator reviewing the migrated ticket promotes it to Pending close',
+      legacyViewed.json.closureReviewPromoted === true && legacyPending.json.status === 'Pending close');
+    const legacyClose = await api('PATCH', `/api/tickets/${legacyTicketId}`, { status: 'Closed' }, msangi);
+    const legacyClosedNotifs = await api('GET', '/api/notifications', undefined, tech2);
+    check('closing notifies the assigned technician for the migrated ticket pair',
+      legacyClose.json.status === 'Closed'
+      && legacyClosedNotifs.json.items.some((n) => n.ticketId === legacyTicketId && n.type === 'ticket_closed' && !n.readAt));
+
+    const reassignedTicket = await api('POST', '/api/tickets', {
+      title: 'Creator remains reviewer after another admin assigns', system: 'GEN-03', dataCentreId: betaId,
+      severity: 'P3', description: 'Assigned later by a different administrator',
+    }, msangi);
+    const reassignedId = reassignedTicket.json.id;
+    const reassigned = await api('PATCH', `/api/tickets/${reassignedId}`, { assigneeIds: [tech2Id] }, amos);
+    check('a different administrator can assign a technician to the creator ticket',
+      reassigned.status === 200 && reassigned.json.assigneeId === tech2Id);
+    const reassignedRequest = await api('PATCH', `/api/tickets/${reassignedId}`, { status: 'Pending close' }, tech2);
+    const creatorReviewNotifs = await api('GET', '/api/notifications', undefined, msangi);
+    const assignerReviewNotifs = await api('GET', '/api/notifications', undefined, amos);
+    check('closure review goes to the ticket creator, not a different assigning administrator',
+      reassignedRequest.json.closeRequestPending
+      && creatorReviewNotifs.json.items.some((n) => n.ticketId === reassignedId && n.type === 'ticket_review' && !n.readAt)
+      && !assignerReviewNotifs.json.items.some((n) => n.ticketId === reassignedId && n.type === 'ticket_review'));
+    check('a different administrator cannot close the reassigned ticket directly',
+      (await api('PATCH', `/api/tickets/${reassignedId}`, { status: 'Closed' }, amos)).status === 409);
+    await api('POST', '/api/notifications/read-conversation', { ticketId: reassignedId }, msangi);
+    const reassignedPromoted = await api('GET', `/api/tickets/${reassignedId}`, undefined, msangi);
+    check('creator viewing the reassigned ticket promotes it and only the creator can close',
+      reassignedPromoted.json.status === 'Pending close'
+      && (await api('PATCH', `/api/tickets/${reassignedId}`, { status: 'Closed' }, amos)).status === 403
+      && (await api('PATCH', `/api/tickets/${reassignedId}`, { status: 'Closed' }, msangi)).json.status === 'Closed');
 
     const techAll = await api('GET', '/api/tickets', undefined, tech1);
     check('technician All statuses means no status filter', techAll.status === 200 && techAll.json.some((t) => t.id === ticket1Id));
@@ -417,7 +483,8 @@ async function main() {
     check('NOC engineer can view SLA details in their scope',
       engineerSla.status === 200 && engineerSla.json.tickets.some((t) => t.id === ticket1Id));
     check('SLA details exclude tickets outside technician data-centre assignment',
-      betaTechSla.status === 200 && betaTechSla.json.tickets.length === 0);
+      betaTechSla.status === 200 && !betaTechSla.json.tickets.some((t) => t.id === ticket1Id)
+      && betaTechSla.json.tickets.every((t) => [legacyTicketId, reassignedId].includes(t.id)));
     const allTickets = await api('GET', '/api/tickets', undefined, amos);
     const openTickets = await api('GET', '/api/tickets?status=Open', undefined, amos);
     const resolvedList = await api('GET', '/api/tickets?resolved=1', undefined, amos);

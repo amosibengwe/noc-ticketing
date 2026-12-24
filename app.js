@@ -1447,21 +1447,28 @@ function capturePhoto() {
 function renderTicketSide(t) {
   const canModify = S.permissions.canModifyTickets;
   const canAssign = S.permissions.isAdmin || S.permissions.isOperator;
+  const isCreator = Boolean(t.createdBy && S.user && t.createdBy === S.user.id);
   const assignees = t.assignees || [];
-  const allowedStatuses = canModify
-    ? canAssign
-      ? STATUSES
-      : t.closeRequestPending
-        ? ['Open']
-        : ['Open', 'Pending close', 'Pending reminder'].filter((s) => {
-        const allowed = {
-          Open: ['Pending close', 'Pending reminder'],
-          'Pending close': ['Open'],
-          'Pending reminder': ['Open'],
-        };
-        return s === t.status || (allowed[t.status] || []).includes(s);
-      })
-    : [];
+  let allowedStatuses = [];
+  if (canModify && canAssign) {
+    if (t.status === 'Pending close') {
+      allowedStatuses = isCreator ? ['Pending close', 'Open', 'Closed'] : ['Pending close', 'Open'];
+    } else if (t.status === 'Closed') {
+      allowedStatuses = ['Closed', 'Open'];
+    } else if (t.status === 'Open') {
+      allowedStatuses = ['Open', 'Pending reminder'];
+    } else {
+      allowedStatuses = ['Pending reminder', 'Open'];
+    }
+  } else if (canModify) {
+    allowedStatuses = t.closeRequestPending
+      ? ['Open']
+      : [t.status, ...({
+        Open: ['Pending close', 'Pending reminder'],
+        'Pending close': ['Open'],
+        'Pending reminder': ['Open'],
+      }[t.status] || [])];
+  }
   const statusOptions = allowedStatuses.map((s) => `<option ${s === t.status ? 'selected' : ''}>${s}</option>`).join('');
   const recent = (t.activity || [])
     .filter((a) => !['note', 'attachment'].includes(a.type))
@@ -1642,6 +1649,7 @@ async function patchTicket(payload) {
       ? `${S.ticket.number} submitted for creator review`
       : `${S.ticket.number} updated`);
   } catch (ex) {
+    renderTicketView();
     toast(ex.message);
   }
 }

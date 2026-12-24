@@ -244,11 +244,40 @@ function addActivity(ticketId, actor, type, text, message, {
   return activityId;
 }
 
+function userExists(userId) {
+  return Boolean(userId && db.prepare('SELECT 1 FROM users WHERE id = ?').get(userId));
+}
+
+// The person who created/assigned the ticket is its reviewer. New tickets store
+// tickets.created_by, while older or imported rows may only carry the actor in
+// their creation/assignment activity. Resolve both so every creator/technician
+// pair follows the same closure workflow.
+function ticketCreatorId(ticketOrId) {
+  const ticket = typeof ticketOrId === 'object' && ticketOrId
+    ? ticketOrId
+    : db.prepare('SELECT id, created_by FROM tickets WHERE id = ?').get(ticketOrId);
+  if (!ticket) return null;
+  if (ticket.created_by && userExists(ticket.created_by)) return ticket.created_by;
+
+  const actor = db.prepare(
+    `SELECT actor_id FROM ticket_activity
+     WHERE ticket_id = ? AND actor_id IS NOT NULL AND actor_id != ''
+     ORDER BY CASE
+       WHEN type = 'create' THEN 0
+       WHEN type = 'status' AND text LIKE 'Assigned to %' THEN 1
+       WHEN type = 'status' AND text LIKE 'State changed %' THEN 2
+       ELSE 3
+     END, id ASC
+     LIMIT 1`
+  ).get(ticket.id);
+  return actor?.actor_id && userExists(actor.actor_id) ? actor.actor_id : null;
+}
+
 function promoteClosureRequestOnReviewOpen(user, ticketId) {
   const ticket = db.prepare(
     `SELECT id, number, status, created_by, close_requested_at FROM tickets WHERE id = ?`
   ).get(ticketId);
-  if (!ticket || ticket.created_by !== user.id || ticket.status !== 'Open' || !ticket.close_requested_at) return false;
+  if (!ticket || ticketCreatorId(ticket) !== user.id || ticket.status !== 'Open' || !ticket.close_requested_at) return false;
 
   const timestamp = now();
   db.prepare(
@@ -294,6 +323,10 @@ function setAssignees(ticketId, userIds) {
 }
 
 function ticketPublic(row, { withActivity = false } = {}) {
+  const creatorId = row.created_by || ticketCreatorId(row);
+  const creatorName = row.created_by_name
+    || (creatorId ? db.prepare('SELECT name FROM users WHERE id = ?').get(creatorId)?.name : null)
+    || null;
   const t = {
     id: row.id,
     number: row.number,
@@ -312,8 +345,8 @@ function ticketPublic(row, { withActivity = false } = {}) {
     dataCentreId: row.data_centre_id,
     dataCentreName: row.data_centre_name || null,
     dataCentreCode: row.data_centre_code || null,
-    createdBy: row.created_by,
-    createdByName: row.created_by_name || null,
+    createdBy: creatorId,
+    createdByName: creatorName,
     assigneeId: row.assignee_id,
     assigneeName: row.assignee_name || null,
     aivaAlarmId: row.aiva_alarm_id || null,
@@ -1282,6 +1315,7 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
   const activity = [];
   const admin = isAdmin(req.user);
   const technician = req.user.role === 'technician';
+  const creatorId = ticketCreatorId(t);
 
   // assignees
   let newAssigneeIds = null;
@@ -1295,16 +1329,22 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
   // status and the technician's separate closure request
   if (body.status !== undefined && body.status !== t.status) {
     if (!STATUSES.includes(body.status)) return res.status(400).json({ error: 'Invalid state' });
-    if (technician && t.close_requested_at && body.status !== 'Open') {
-      return res.status(409).json({ error: 'Wait for the ticket creator to review the pending closure request' });
-    }
     if (body.status === 'Closed' && t.status !== 'Pending close') {
       return res.status(409).json({ error: 'The assigned technician must submit Pending close and the creator must review it before closure' });
     }
-    if (body.status === 'Closed' && t.created_by !== req.user.id) {
+    if (body.status === 'Closed' && creatorId !== req.user.id) {
       return res.status(403).json({ error: 'Only the ticket creator can approve and close a Pending close ticket' });
     }
-    if (technician) {
+    if (body.status === 'Closed' && t.close_requested_at) {
+      return res.status(409).json({ error: 'Wait for the ticket creator to review the closure request before closing' });
+    }
+    if (body.status === 'Pending close' && !technician) {
+      return res.status(409).json({ error: "Pending close is set when the ticket creator opens the technician's closure review" });
+    }
+    if (technician && body.status !== 'Closed') {
+      if (t.close_requested_at) {
+        return res.status(409).json({ error: 'Wait for the ticket creator to review the pending closure request' });
+      }
       const allowed = {
         Open: ['Pending close', 'Pending reminder'],
         'Pending close': ['Open'],
@@ -1314,13 +1354,8 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
         return res.status(403).json({ error: `Technicians cannot move a ticket from ${t.status} to ${body.status}` });
       }
     }
-    if (body.status === 'Pending close' && !(body.resolutionNotes || t.resolution_notes)) {
-      return res.status(400).json({ error: 'Add resolution details before moving the ticket to Pending close' });
-    }
-    if (body.status === 'Pending close' && technician && t.close_requested_at) {
-      return res.status(409).json({ error: 'A closure review request is already waiting for the ticket creator' });
-    }
     if (body.status === 'Pending close' && technician) {
+      if (!creatorId) return res.status(409).json({ error: 'This ticket has no creator who can review the closure request' });
       changes.closeRequest = true;
       activity.push(['status', `${req.user.name} requested closure review`]);
     } else {
@@ -1388,7 +1423,7 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
         db.prepare('UPDATE tickets SET resolved_at = NULL, closed_at = NULL WHERE id = ?').run(t.id);
       }
       if (status === 'Closed') db.prepare('UPDATE tickets SET closed_at = ? WHERE id = ?').run(now(), t.id);
-      if (status === 'Open') db.prepare('UPDATE tickets SET close_requested_at = NULL, close_requested_by = NULL WHERE id = ?').run(t.id);
+      db.prepare('UPDATE tickets SET close_requested_at = NULL, close_requested_by = NULL WHERE id = ?').run(t.id);
       db.prepare('UPDATE tickets SET pending_until = ? WHERE id = ?')
         .run(status === 'Pending reminder' ? (changes.pendingUntil || null) : null, t.id);
     }
@@ -1423,8 +1458,8 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
       if (type === 'status' && text.endsWith('requested closure review')) closeRequestActivityId = activityId;
     }
 
-    if (changes.closeRequest && t.created_by && t.created_by !== req.user.id) {
-      notify([t.created_by], t.id, 'ticket_review', `Closure review needed: ${t.number}`,
+    if (changes.closeRequest && creatorId && creatorId !== req.user.id) {
+      notify([creatorId], t.id, 'ticket_review', `Closure review needed: ${t.number}`,
         `${req.user.name} submitted ${t.number} for closure. Open this notification to review the request; then set Closed to approve or Open to decline.`, closeRequestActivityId);
     }
     if (changes.status === 'Closed') {
@@ -1950,15 +1985,13 @@ app.post('/api/notifications/read', requireAuth, (req, res) => {
   const { ids, all } = req.body || {};
   const readAt = now();
   let openedIds = [];
-  let reviewTicketIds = [];
   if (all) {
-    const unreadRows = db.prepare('SELECT id, ticket_id, type FROM notifications WHERE user_id = ? AND read_at IS NULL').all(req.user.id);
+    const unreadRows = db.prepare('SELECT id FROM notifications WHERE user_id = ? AND read_at IS NULL').all(req.user.id);
     openedIds = unreadRows.map((row) => row.id);
-    reviewTicketIds = unreadRows.filter((row) => row.type === 'ticket_review').map((row) => row.ticket_id);
     db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(readAt, req.user.id);
   } else if (Array.isArray(ids) && ids.length) {
     const uniqueIds = [...new Set(ids.map(Number).filter(Number.isInteger))];
-    const select = db.prepare('SELECT id, ticket_id, type, read_at FROM notifications WHERE id = ? AND user_id = ?');
+    const select = db.prepare('SELECT id, read_at FROM notifications WHERE id = ? AND user_id = ?');
     const update = db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL');
     for (const id of uniqueIds) {
       const row = select.get(id, req.user.id);
@@ -1967,10 +2000,8 @@ app.post('/api/notifications/read', requireAuth, (req, res) => {
         update.run(readAt, id, req.user.id);
         openedIds.push(id);
       }
-      if (row.type === 'ticket_review' && row.ticket_id) reviewTicketIds.push(row.ticket_id);
     }
   }
-  for (const ticketId of [...new Set(reviewTicketIds)]) promoteClosureRequestOnReviewOpen(req.user, ticketId);
   const unread = db.prepare('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL').get(req.user.id).c;
   res.json({ ok: true, openedIds, readAt, unread });
 });
@@ -1990,7 +2021,7 @@ app.post('/api/notifications/read-conversation', requireAuth, (req, res) => {
     const update = db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL');
     for (const id of openedIds) update.run(readAt, id, req.user.id);
   }
-  const reviewed = req.user.id === ticket.created_by
+  const reviewed = req.user.id === ticketCreatorId(ticket)
     ? promoteClosureRequestOnReviewOpen(req.user, ticketId)
     : false;
   const unread = db.prepare('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL').get(req.user.id).c;
