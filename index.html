@@ -124,6 +124,32 @@
           <div id="dashContent"></div>
         </section>
 
+        <!-- SLA performance details -->
+        <section id="view-sla" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>SLA Performance</h1>
+              <p class="view-sub">Resolution performance for tickets you are authorized to view.</p>
+            </div>
+            <div class="view-actions"><button class="btn ghost" id="btnSlaDashboard" type="button">← Dashboard</button></div>
+          </div>
+          <div id="slaPerformanceSummary" class="dash-card"></div>
+          <div class="table-card" style="margin-top:16px">
+            <div class="table-head"><h2>Performance by priority</h2></div>
+            <div class="table-scroll"><table class="ticket-table">
+              <thead><tr><th>Priority</th><th class="center">Resolved</th><th class="center">Within target</th><th class="center">Compliance</th><th class="center">Resolve target</th></tr></thead>
+              <tbody id="slaSeverityRows"></tbody>
+            </table></div>
+          </div>
+          <div class="table-card" style="margin-top:16px">
+            <div class="table-head"><h2>Resolved tickets</h2><span id="slaTicketCount" class="muted"></span></div>
+            <div class="table-scroll"><table class="ticket-table">
+              <thead><tr><th>Ticket</th><th>Title</th><th>Data centre</th><th>Priority</th><th class="center">Resolution time</th><th class="center">Target</th><th class="center">Result</th></tr></thead>
+              <tbody id="slaTicketRows"></tbody>
+            </table></div>
+          </div>
+        </section>
+
         <!-- Tickets -->
         <section id="view-tickets" class="view hidden">
           <div class="view-head">
@@ -465,7 +491,7 @@
           <div class="view-head">
             <div>
               <h1>Data centres</h1>
-              <p class="view-sub">Sites, their AIVA mapping, assigned staff and ticket load.</p>
+              <p class="view-sub">Data centres, assigned technicians and ticket load.</p>
             </div>
             <div class="view-actions">
               <button class="btn primary" id="btnAddDc" type="button">+ Add data centre</button>
@@ -480,12 +506,9 @@
                     <th>Code</th>
                     <th>Name</th>
                     <th>Location</th>
-                    <th>Engineers</th>
-                    <th>Technicians</th>
-                    <th>Open tickets</th>
-                    <th>Alarms</th>
-                    <th>AIVA site</th>
-                    <th>Status</th>
+                    <th class="center">Technicians</th>
+                    <th class="center">Open tickets</th>
+                    <th class="center">Status</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
@@ -545,12 +568,12 @@
           <div class="view-head">
             <div>
               <h1>Settings</h1>
-              <p class="view-sub">AIVA integration, SLA policy and your account security.</p>
+              <p class="view-sub">Personal appearance, SLA policy and your account security.</p>
             </div>
           </div>
 
           <div class="settings-grid">
-            <article class="settings-card" data-admin-only="true">
+            <article class="settings-card aiva-settings-card hidden" data-admin-only="true">
               <div class="settings-head">
                 <h2>AIVA integration</h2>
                 <span class="settings-hint">Alarms are fetched in the background; the token never leaves the server.</span>
@@ -579,6 +602,21 @@
               </div>
               <div id="aivaStatusBox" class="aiva-status-box"></div>
               <p class="settings-hint">Each data centre's AIVA <code>site_id</code> is configured in Data centres → Edit. Alarms are filtered per site, never mixed.</p>
+            </article>
+
+            <article class="settings-card theme-settings-card">
+              <div class="settings-head">
+                <h2>Theme</h2>
+                <span class="settings-hint">Choose the appearance for this browser. The top-bar toggle stays in sync.</span>
+              </div>
+              <div id="themeOptions" class="theme-options" role="group" aria-label="Choose theme">
+                <button class="theme-choice" type="button" data-theme-choice="dark" aria-pressed="false">
+                  <span class="theme-preview theme-preview-dark" aria-hidden="true"></span><span>Dark</span><small class="theme-current"></small>
+                </button>
+                <button class="theme-choice" type="button" data-theme-choice="light" aria-pressed="false">
+                  <span class="theme-preview theme-preview-light" aria-hidden="true"></span><span>Light</span><small class="theme-current"></small>
+                </button>
+              </div>
             </article>
 
             <article class="settings-card" data-admin-only="true">
@@ -809,7 +847,7 @@
       <div class="modal-head">
         <div>
           <h2 id="dcModalTitle">Add data centre</h2>
-          <p class="modal-sub">Sites group alarms, tickets and staff. The AIVA site ID links a site to its monitoring alarms.</p>
+          <p class="modal-sub">Sites group tickets and assigned staff.</p>
         </div>
         <button class="icon-btn" type="button" data-close="modalDc" aria-label="Close">×</button>
       </div>
@@ -824,9 +862,6 @@
           </label>
           <label class="field">Location
             <input id="dcLocation" placeholder="City / address" />
-          </label>
-          <label class="field">AIVA site ID
-            <input id="dcAivaSite" placeholder="AIVA site_id for this data centre" />
           </label>
           <label class="field span-2">Description
             <textarea id="dcDescription" rows="3" placeholder="What this site contains…"></textarea>

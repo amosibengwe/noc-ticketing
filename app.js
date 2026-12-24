@@ -48,6 +48,7 @@ const S = {
   tickets: [],
   ticket: null,
   viewingAttachment: null,
+  conversationReadKey: '',
   alarms: [],
   alarmDcId: '',
   alarmSelection: new Set(),
@@ -59,6 +60,7 @@ const S = {
   aiva: null,
   settings: { sla: {}, org: {} },
   dashboard: null,
+  slaPerformance: null,
   audit: [],
   notifications: { unread: 0, items: [] },
   filters: { search: '', status: '', severity: '', site: '', assignee: '', resolved: '', excludeClosed: '', unassigned: '' },
@@ -251,27 +253,61 @@ function toast(message) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
 }
 
-function openNotificationFromPopup(notification) {
+function applyOpenedNotifications(result, fallbackIds = []) {
+  const ids = new Set((result.openedIds || fallbackIds).map(Number));
+  const readAt = result.readAt || new Date().toISOString();
+  for (const notification of S.notifications.items || []) {
+    if (ids.has(Number(notification.id))) notification.readAt = readAt;
+  }
+  if (Number.isFinite(result.unread)) {
+    S.notifications.unread = result.unread;
+    if (S.me) S.me.unreadNotifications = result.unread;
+  }
+  renderTopbar();
+  if (S.view === 'notifications') renderNotificationList();
+}
+
+async function markNotificationsOpened(ids) {
+  const result = await api('POST', '/api/notifications/read', { ids });
+  applyOpenedNotifications(result, ids);
+  return result;
+}
+
+async function markConversationNotificationsOpened(ticket) {
+  if (!ticket || S.view !== 'ticket') return;
+  const messages = (ticket.activity || []).filter((activity) => ['note', 'attachment'].includes(activity.type));
+  const latestMessageId = messages.length ? messages[messages.length - 1].id : '';
+  const key = `${S.user?.id || ''}:${ticket.id}:${ticket.updatedAt}:${latestMessageId}`;
+  if (key === S.conversationReadKey) return;
+  S.conversationReadKey = key;
+  try {
+    const result = await api('POST', '/api/notifications/read-conversation', { ticketId: ticket.id });
+    applyOpenedNotifications(result);
+    if (result.closureReviewPromoted && S.ticket?.id === ticket.id) {
+      S.ticket = await api('GET', `/api/tickets/${ticket.id}`);
+      renderTicketView();
+      await loadTickets();
+    }
+  } catch (_) {
+    if (S.conversationReadKey === key) S.conversationReadKey = '';
+  }
+}
+
+async function openNotificationFromPopup(notification) {
   if (!notification) return;
   if (!notification.readAt) {
-    api('POST', '/api/notifications/read', { ids: [notification.id] }).then(() => {
-      notification.readAt = new Date().toISOString();
-      S.notifications.unread = Math.max(0, (S.notifications.unread || 0) - 1);
-      S.me.unreadNotifications = S.notifications.unread;
-      renderTopbar();
-    }).catch(() => {});
+    try { await markNotificationsOpened([notification.id]); } catch (_) { /* keep notification available */ }
   }
   if (notification.ticketId) {
-    selectTicket(notification.ticketId).then(() => {
-      if (!notification.activityId) return;
-      requestAnimationFrame(() => {
-        const target = document.querySelector(`[data-msg-id="${notification.activityId}"], [data-activity-id="${notification.activityId}"]`);
-        if (target) {
-          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          target.classList.add('activity-target');
-          setTimeout(() => target.classList.remove('activity-target'), 2400);
-        }
-      });
+    await selectTicket(notification.ticketId);
+    if (!notification.activityId) return;
+    requestAnimationFrame(() => {
+      const target = document.querySelector(`[data-msg-id="${notification.activityId}"], [data-activity-id="${notification.activityId}"]`);
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.classList.add('activity-target');
+        setTimeout(() => target.classList.remove('activity-target'), 2400);
+      }
     });
   }
 }
@@ -303,8 +339,9 @@ function syncIncomingNotifications(data, showPopups) {
   if (S.view === 'notifications') renderNotificationList();
 
   if (showPopups) {
+    const popupTypes = new Set(['reply', 'mention', 'ticket_review', 'ticket_closed']);
     for (const item of items) {
-      if (!S.seenNotificationIds.has(item.id) && !item.readAt && item.type === 'reply') {
+      if (!S.seenNotificationIds.has(item.id) && !item.readAt && popupTypes.has(item.type)) {
         showReplyNotificationPopup(item);
       }
     }
@@ -331,7 +368,9 @@ function startReplyNotifications() {
       S.me.unreadNotifications = S.notifications.unread;
       renderTopbar();
       if (S.view === 'notifications') renderNotificationList();
-      showReplyNotificationPopup(notification);
+      if (!notification.readAt && ['reply', 'mention', 'ticket_review', 'ticket_closed'].includes(notification.type)) {
+        showReplyNotificationPopup(notification);
+      }
     } catch (_) { /* ignore malformed event */ }
   });
   events.onerror = () => { /* browser reconnects automatically */ };
@@ -529,6 +568,19 @@ async function logout() {
 
 /* ---------- Shell rendering ---------- */
 
+function renderThemePicker() {
+  const host = $('#themeOptions');
+  if (!host) return;
+  const current = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  host.querySelectorAll('[data-theme-choice]').forEach((button) => {
+    const selected = button.dataset.themeChoice === current;
+    button.classList.toggle('selected', selected);
+    button.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    const marker = button.querySelector('.theme-current');
+    if (marker) marker.textContent = selected ? 'Current' : '';
+  });
+}
+
 function applyTheme(theme) {
   const next = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = next;
@@ -541,6 +593,7 @@ function applyTheme(theme) {
     toggle.title = `Switch to ${target} theme`;
     toggle.setAttribute('aria-label', `Switch to ${target} theme`);
   }
+  renderThemePicker();
 }
 
 function renderTopbar() {
@@ -557,11 +610,13 @@ function renderTopbar() {
 
   const avail = $('#btnAvailability');
   if (u.role === 'technician') {
+    const onsite = isOnsite(u.availability);
     avail.classList.remove('hidden');
-    avail.innerHTML = `Status · <strong>${esc(availLabel(u.availability))}</strong>`;
-    avail.classList.toggle('avail-onsite', isOnsite(u.availability));
-    avail.classList.toggle('avail-offsite', !isOnsite(u.availability));
-    avail.title = 'Set yourself Onsite or Offsite';
+    avail.textContent = onsite ? 'ONSITE' : 'OFFSITE';
+    avail.classList.toggle('avail-onsite', onsite);
+    avail.classList.toggle('avail-offsite', !onsite);
+    avail.setAttribute('aria-pressed', onsite ? 'true' : 'false');
+    avail.title = `Currently ${onsite ? 'ONSITE' : 'OFFSITE'} · click to switch`;
   } else {
     avail.classList.add('hidden');
   }
@@ -576,13 +631,11 @@ function renderTopbar() {
 
 const NAV_ITEMS = () => {
   const isAdmin = S.permissions.isAdmin;
-  const isOperator = S.permissions.isOperator || isAdmin;
   const noTicketAccess = S.permissions.hasNoTicketAccess;
   const items = [
     { section: 'Operations' },
     { view: 'dashboard', label: 'Dashboard', icon: '▦' },
     ...(noTicketAccess ? [] : [{ view: 'tickets', label: 'Tickets', icon: '▤' }]),
-    ...(isOperator ? [{ view: 'alarms', label: 'Alarm console', icon: '⚡' }] : []),
     ...(isAdmin ? [
       { section: 'Administration' },
       { view: 'users', label: 'NOC users', icon: '☰' },
@@ -609,7 +662,7 @@ function renderNav() {
 
 /* ---------- Router ---------- */
 
-const ROUTE_VIEWS = new Set(['dashboard', 'tickets', 'ticket', 'alarms', 'alarm-summary', 'users', 'technicians', 'my-data-centres', 'data-centres', 'audit', 'settings', 'notifications']);
+const ROUTE_VIEWS = new Set(['dashboard', 'tickets', 'ticket', 'sla', 'users', 'technicians', 'my-data-centres', 'data-centres', 'audit', 'settings', 'notifications']);
 
 function routeFromLocation() {
   const raw = location.hash.replace(/^#\/?/, '');
@@ -684,8 +737,6 @@ async function renderRouteFromLocation() {
   applyRouteParams(route);
   let view = route.view;
   if (S.permissions.hasNoTicketAccess && ['tickets', 'ticket'].includes(view)) view = 'dashboard';
-  if (view === 'alarms' && !(S.permissions.isOperator || S.permissions.isAdmin)) view = 'dashboard';
-  if (view === 'alarm-summary' && !S.permissions.isManagement) view = 'dashboard';
   if (view === 'users' && !S.permissions.canManageUsers) view = 'dashboard';
   if (view === 'technicians' && !(S.permissions.isOperator || S.permissions.isAdmin)) view = 'dashboard';
   if (view === 'my-data-centres' && !(S.permissions.isOperator || S.permissions.isAdmin)) view = 'dashboard';
@@ -708,8 +759,7 @@ async function renderRouteFromLocation() {
       S.ticket = await api('GET', `/api/tickets/${route.id}`);
       renderTicketView();
       startTicketPoll();
-    } else if (view === 'alarms') await openAlarmsView();
-    else if (view === 'alarm-summary') await renderAlarmSummaryView();
+    } else if (view === 'sla') await renderSlaPerformanceView();
     else if (view === 'users') await renderUsersView();
     else if (view === 'technicians') await renderTechniciansView();
     else if (view === 'my-data-centres') await renderMyDataCentresView();
@@ -780,10 +830,10 @@ function ticketsByDcCard(rows) {
       <div class="dash-card-head"><h2>Tickets by data centre</h2><span class="muted">${rows.length} sites</span></div>
       <div class="dash-card-body">
         <table class="mini-table">
-          <thead><tr><th>Data centre</th><th class="num">Open</th><th class="num">Total</th><th class="num">Alarms</th></tr></thead>
+          <thead><tr><th>Data centre</th><th class="num">Open</th><th class="num">Total</th></tr></thead>
           <tbody>${rows.map((dc) => `
             <tr><td>${esc(dc.name)} <span class="small-note">${esc(dc.code)}</span></td>
-            <td class="num">${dc.open}</td><td class="num">${dc.total}</td><td class="num">${dc.alarms}</td></tr>`).join('')}
+            <td class="num">${dc.open}</td><td class="num">${dc.total}</td></tr>`).join('')}
           </tbody>
         </table>
       </div>
@@ -792,7 +842,9 @@ function ticketsByDcCard(rows) {
 
 async function renderDashboard() {
   const data = await api('GET', '/api/dashboard');
+  const slaPerformance = await api('GET', '/api/sla-performance');
   S.dashboard = data;
+  S.slaPerformance = slaPerformance;
   const isAdmin = S.permissions.isAdmin;
   const isTech = S.permissions.isTechnician;
 
@@ -805,7 +857,7 @@ async function renderDashboard() {
         ? 'Your access has not been configured yet.'
         : isTech
           ? 'Your assigned tickets and status.'
-          : 'Your data centres, alarms and tickets.';
+          : 'Your data centres and tickets.';
 
   const stat = (label, icon, value, hint, tone = '', action = null) => `
     <article class="stat ${tone} ${action ? 'clickable' : ''}" ${action ? `role="button" tabindex="0" data-dashboard-action="${esc(JSON.stringify(action))}" aria-label="${esc(`${label}: ${value}. Open matching list`)}"` : ''}>
@@ -816,6 +868,12 @@ async function renderDashboard() {
   const allTicketFilters = { search: '', status: '', severity: '', site: '', assignee: '', resolved: '', excludeClosed: '', unassigned: '' };
   const ticketsAction = (ticketFilters) => ({ view: 'tickets', ticketFilters: { ...allTicketFilters, ...ticketFilters } });
   const usersAction = (userFilters) => ({ view: 'users', userFilters });
+  const slaStat = () => {
+    const pct = slaPerformance.summary.compliancePct;
+    return stat('SLA Performance', '◷', pct == null ? '–' : `${pct}%`,
+      `${slaPerformance.summary.met} of ${slaPerformance.summary.resolvedTotal} resolved within SLA`,
+      pct != null && pct >= 90 ? 'ok' : '', { view: 'sla' });
+  };
 
   let cards = '';
   let extras = '';
@@ -829,28 +887,12 @@ async function renderDashboard() {
       stat('Resolved tickets', '✓', t.resolved, 'Pending close or closed', 'ok', ticketsAction({ resolved: '1' })),
       stat('Active NOC users', '☰', t.users, 'Active NOC accounts', '', usersAction({ search: '', role: 'noc', dc: '', status: 'Active', availability: '', page: 1 })),
       stat('Technicians online', '◉', `${t.techniciansOnline}/${t.techniciansTotal}`, 'Available for assignment', '', usersAction({ search: '', role: 'technician', dc: '', status: 'Active', availability: 'ONSITE', page: 1 })),
-      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Current monitoring alarms', '', { view: 'alarms', allDataCentres: true }),
+      slaStat(),
     ].join('');
 
-    const slaPct = data.sla.compliancePct;
     extras = `
       <div class="dash-grid">
         ${ticketsByDcCard(data.ticketsByDc)}
-
-        <section class="dash-card">
-          <div class="dash-card-head"><h2>SLA performance</h2><span class="muted">${data.sla.resolvedTotal} resolved</span></div>
-          <div class="dash-card-body">
-            <div class="sla-meter">
-              <div class="sla-ring" style="--pct:${slaPct ?? 0}"><span>${slaPct == null ? '–' : `${slaPct}%`}</span></div>
-              <div class="sla-meta">
-                <div><strong>${data.sla.met}</strong> of <strong>${data.sla.resolvedTotal}</strong> resolutions within SLA</div>
-                <div>Average MTTR: <strong>${data.sla.mttrMinutes == null ? '–' : fmtDur(data.sla.mttrMinutes * MINUTE)}</strong></div>
-                <div class="small-note">Measured against the configured SLA policy.</div>
-              </div>
-            </div>
-          </div>
-        </section>
-
         <section class="dash-card wide">
           <div class="dash-card-head"><h2>Recent activity</h2></div>
           <div class="dash-card-body">${activityFeed(data.recentActivity)}</div>
@@ -863,7 +905,7 @@ async function renderDashboard() {
       stat('Open tickets', '▣', t.open, 'Status: Open', '', ticketsAction({ status: 'Open' })),
       stat('Critical / Urgent', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok', ticketsAction({ severity: 'P1,P2', excludeClosed: '1' })),
       stat('Resolved', '✓', t.resolved, 'Pending close or closed', 'ok', ticketsAction({ resolved: '1' })),
-      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Per-site totals; alarm details restricted by role', '', { view: 'alarm-summary' }),
+      slaStat(),
     ].join('');
     extras = `
       <div class="dash-grid">
@@ -890,7 +932,7 @@ async function renderDashboard() {
       stat('Open tickets', '▣', t.openTickets, 'Status: Open at my data centres', '', ticketsAction({ status: 'Open' })),
       stat('Awaiting assignment', '◷', t.unassigned, t.unassigned ? 'Needs a technician' : 'All assigned', t.unassigned ? 'warn' : 'ok', ticketsAction({ status: 'Open', unassigned: '1' })),
       stat('Critical / Urgent', '⚠', t.critical, 'Active high severity', t.critical ? 'warn' : 'ok', ticketsAction({ severity: 'P1,P2', excludeClosed: '1' })),
-      stat('Active AIVA alarms', '⚡', t.alarmsActive, 'Live monitoring', '', { view: 'alarms', allDataCentres: true }),
+      slaStat(),
       stat('Technicians available', '◉', t.availableTechnicians, 'Marked ONSITE', '', { view: 'technicians' }),
     ].join('');
 
@@ -900,11 +942,11 @@ async function renderDashboard() {
           <div class="dash-card-head"><h2>My data centres</h2></div>
           <div class="dash-card-body">
             <table class="mini-table">
-              <thead><tr><th>Data centre</th><th class="num">Alarms</th><th class="num">Open</th><th class="num">Techs onsite</th></tr></thead>
+              <thead><tr><th>Data centre</th><th class="num">Open</th><th class="num">Techs onsite</th></tr></thead>
               <tbody>${data.dataCentres.map((dc) => `
-                <tr><td>${esc(dc.name)}</td><td class="num">${dc.alarms}</td>
+                <tr><td>${esc(dc.name)}</td>
                 <td class="num">${dc.openTickets}</td><td class="num">${dc.availableTechnicians}/${dc.technicians}</td></tr>`).join('')
-                || '<tr><td colspan="4" class="muted">No data centres assigned yet. Ask an administrator.</td></tr>'}
+                || '<tr><td colspan="3" class="muted">No data centres assigned yet. Ask an administrator.</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -949,6 +991,32 @@ async function renderDashboard() {
   }
 
   $('#dashContent').innerHTML = `<section class="stats">${cards}</section>${extras}`;
+}
+
+async function renderSlaPerformanceView() {
+  const data = await api('GET', '/api/sla-performance');
+  S.slaPerformance = data;
+  const summary = data.summary;
+  $('#slaPerformanceSummary').innerHTML = `
+    <div class="sla-summary-stats">
+      <div><span>Compliance</span><strong>${summary.compliancePct == null ? '–' : `${summary.compliancePct}%`}</strong></div>
+      <div><span>Within target</span><strong>${summary.met} / ${summary.resolvedTotal}</strong></div>
+      <div><span>Average resolution</span><strong>${summary.mttrMinutes == null ? '–' : fmtDur(summary.mttrMinutes * MINUTE)}</strong></div>
+    </div>`;
+  $('#slaSeverityRows').innerHTML = data.bySeverity.map((row) => `
+    <tr><td><span class="sev ${sevClass(row.severity)}">${esc(row.label)}</span></td>
+      <td class="center">${row.resolved}</td><td class="center">${row.met}</td>
+      <td class="center">${row.compliancePct == null ? '–' : `${row.compliancePct}%`}</td>
+      <td class="center">${row.targetMinutes == null ? '–' : fmtDur(row.targetMinutes * MINUTE)}</td></tr>`).join('');
+  $('#slaTicketRows').innerHTML = data.tickets.length ? data.tickets.map((ticket) => `
+    <tr data-sla-ticket="${ticket.id}" tabindex="0" role="link">
+      <td class="tid">${esc(ticket.number)}</td><td>${esc(ticket.title)}</td><td>${esc(ticket.dataCentreName)}</td>
+      <td><span class="sev ${sevClass(ticket.severity)}">${esc(sevLabel(ticket.severity))}</span></td>
+      <td class="center">${fmtDur(ticket.durationMinutes * MINUTE)}</td>
+      <td class="center">${ticket.targetMinutes == null ? '–' : fmtDur(ticket.targetMinutes * MINUTE)}</td>
+      <td class="center"><span class="chip ${ticket.withinSla ? 'chip-role-technician' : 'chip-inactive'}">${ticket.withinSla ? 'Met' : ticket.targetMinutes == null ? 'No target' : 'Missed'}</span></td>
+    </tr>`).join('') : '<tr><td colspan="7" class="muted">No resolved tickets in your accessible scope.</td></tr>';
+  $('#slaTicketCount').textContent = `${data.tickets.length}${data.tickets.length === 200 ? '+' : ''} ticket${data.tickets.length === 1 ? '' : 's'}`;
 }
 
 function activityFeed(rows) {
@@ -1125,6 +1193,7 @@ function renderTicketView() {
     $('#composerHint').textContent = `Replying as ${S.user.name} · ${roleLabel(S.user.role)}`;
     renderPendingFiles();
   }
+  markConversationNotificationsOpened(t);
 }
 
 function renderTicketDetails(t) {
@@ -1382,7 +1451,9 @@ function renderTicketSide(t) {
   const allowedStatuses = canModify
     ? canAssign
       ? STATUSES
-      : ['Open', 'Pending close', 'Pending reminder'].filter((s) => {
+      : t.closeRequestPending
+        ? ['Open']
+        : ['Open', 'Pending close', 'Pending reminder'].filter((s) => {
         const allowed = {
           Open: ['Pending close', 'Pending reminder'],
           'Pending close': ['Open'],
@@ -1408,6 +1479,7 @@ function renderTicketSide(t) {
       ${canModify
         ? `<select data-field="status" aria-label="Change status">${statusOptions}</select>`
         : `<div class="side-value"><span class="status ${statusClass(t.status)}">${esc(t.status)}</span></div>`}
+      ${t.closeRequestPending ? '<p class="small-note closure-request-note">Closure requested · awaiting creator review</p>' : ''}
       ${t.status === 'Pending reminder' && canModify ? `
         <label class="small-note" for="pendingUntilInput">Remind at</label>
         <input type="datetime-local" id="pendingUntilInput" class="side-input"
@@ -1566,7 +1638,9 @@ async function patchTicket(payload) {
     S.ticket = await api('PATCH', `/api/tickets/${S.ticket.id}`, payload);
     renderTicketView();
     await loadTickets();
-    toast(`${S.ticket.number} updated`);
+    toast(payload.status === 'Pending close' && S.ticket.closeRequestPending
+      ? `${S.ticket.number} submitted for creator review`
+      : `${S.ticket.number} updated`);
   } catch (ex) {
     toast(ex.message);
   }
@@ -1836,7 +1910,7 @@ async function renderMyDataCentresView() {
       <div class="dash-card-head"><h2>${esc(dc.name)}</h2><span class="chip">${esc(dc.code)}</span></div>
       <div class="dash-card-body">
         <p>${esc(dc.location || 'Location not set')}</p>
-        <p class="small-note">${dc.openTickets} open tickets · ${dc.activeAlarms} active alarms</p>
+        <p class="small-note">${dc.openTickets} open ticket${dc.openTickets === 1 ? '' : 's'}</p>
       </div>
     </article>`).join('') || '<p class="muted">No data centres are assigned to your account.</p>';
 }
@@ -2066,12 +2140,9 @@ async function renderDcsView() {
       <td class="tid">${esc(dc.code)}</td>
       <td><strong>${esc(dc.name)}</strong></td>
       <td class="dc-cell">${esc(dc.location || '–')}</td>
-      <td>${dc.engineers}</td>
-      <td>${dc.techniciansOnline}/${dc.technicians} <span class="small-note">online</span></td>
-      <td>${dc.openTickets}</td>
-      <td>${dc.activeAlarms}</td>
-      <td>${dc.aivaMapped ? `<a class="chip chip-role-technician" href="https://www.aivacloud.net/#/site/${encodeURIComponent(dc.aivaSiteId)}" target="_blank" rel="noopener" title="Open in AIVA">${esc(dc.aivaSiteId)} ↗</a>` : '<span class="chip chip-inactive">not mapped</span>'}</td>
-      <td>${dc.status === 'active' ? '<span class="chip chip-role-technician">Active</span>' : '<span class="chip chip-inactive">Inactive</span>'}</td>
+      <td class="center">${dc.techniciansOnline}/${dc.technicians} <span class="small-note">online</span></td>
+      <td class="center">${dc.openTickets}</td>
+      <td class="center">${dc.status === 'active' ? '<span class="chip chip-role-technician">Active</span>' : '<span class="chip chip-inactive">Inactive</span>'}</td>
       <td>
         <div class="row-actions">
           <button class="btn small ghost" data-dc-action="edit" type="button">Edit</button>
@@ -2088,7 +2159,6 @@ function openDcModal(dc) {
   $('#dcName').value = dc ? dc.name : '';
   $('#dcCode').value = dc ? dc.code : '';
   $('#dcLocation').value = dc ? dc.location : '';
-  $('#dcAivaSite').value = dc ? dc.aivaSiteId : '';
   $('#dcDescription').value = dc ? dc.description : '';
   $('#dcStatus').value = dc ? dc.status : 'active';
   openModal('modalDc');
@@ -2103,7 +2173,6 @@ async function submitDcForm(e) {
     location: $('#dcLocation').value.trim(),
     description: $('#dcDescription').value.trim(),
     status: $('#dcStatus').value,
-    aivaSiteId: $('#dcAivaSite').value.trim(),
   };
   if (!payload.name) return toast('A name is required');
   try {
@@ -2167,13 +2236,11 @@ async function renderSettingsView() {
     if (adminOnly) card.classList.toggle('hidden', !isAdmin);
   });
   $('#accountSummary').textContent = `${S.user.name} · ${S.user.email} · ${ROLE_LABELS[S.user.role]}`;
+  renderThemePicker();
 
   await loadSettings();
 
-  if (isAdmin) {
-    await loadAivaSettings();
-    renderSlaEditor();
-  }
+  if (isAdmin) renderSlaEditor();
 }
 
 async function loadAivaSettings() {
@@ -2553,12 +2620,23 @@ function initEvents() {
     const card = e.target.closest('[data-dashboard-action]');
     if (card && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); runDashboardAction(card); }
   });
+  $('#btnSlaDashboard').addEventListener('click', () => navigate('dashboard'));
+  $('#slaTicketRows').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-sla-ticket]');
+    if (row) selectTicket(Number(row.dataset.slaTicket));
+  });
+  $('#slaTicketRows').addEventListener('keydown', (e) => {
+    const row = e.target.closest('[data-sla-ticket]');
+    if (row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selectTicket(Number(row.dataset.slaTicket)); }
+  });
 
-  // Logo returns to the dashboard (and refreshes it)
+  // Logo refreshes the app and returns to the dashboard.
   const brand = $('#brandHome');
   if (brand) {
     brand.addEventListener('click', () => {
-      if (S.user) navigate('dashboard');
+      if (!S.user) return;
+      history.replaceState({ view: 'dashboard' }, '', routeHash('dashboard'));
+      window.location.reload();
     });
   }
 
@@ -2574,6 +2652,10 @@ function initEvents() {
   $('#btnTheme').addEventListener('click', () => {
     const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
     applyTheme(next);
+  });
+  $('#themeOptions').addEventListener('click', (e) => {
+    const button = e.target.closest('[data-theme-choice]');
+    if (button) applyTheme(button.dataset.themeChoice);
   });
   $('#btnQuickTheme').addEventListener('click', () => {
     const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
@@ -2986,9 +3068,7 @@ function initEvents() {
     const id = Number(item.dataset.notifId);
     const notif = S.notifications.items.find((n) => n.id === id);
     if (notif && !notif.readAt) {
-      await api('POST', '/api/notifications/read', { ids: [id] });
-      notif.readAt = new Date().toISOString();
-      item.classList.remove('unread');
+      try { await markNotificationsOpened([id]); } catch (ex) { return toast(ex.message); }
     }
     if (notif && notif.ticketId) {
       await selectTicket(notif.ticketId);

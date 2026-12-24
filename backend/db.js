@@ -518,6 +518,8 @@ function migrateTicketStates() {
 
   const cols = db.prepare('PRAGMA table_info(tickets)').all().map((c) => c.name);
   if (!cols.includes('pending_until')) db.exec('ALTER TABLE tickets ADD COLUMN pending_until TEXT');
+  if (!cols.includes('close_requested_at')) db.exec('ALTER TABLE tickets ADD COLUMN close_requested_at TEXT');
+  if (!cols.includes('close_requested_by')) db.exec('ALTER TABLE tickets ADD COLUMN close_requested_by TEXT REFERENCES users(id) ON DELETE SET NULL');
 }
 
 migrateTicketStates();

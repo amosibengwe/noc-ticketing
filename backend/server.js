@@ -166,21 +166,10 @@ function publishNotification(row) {
   }
 }
 
-function directReplyRecipient(ticketId, senderId, replyToActivityId) {
-  if (replyToActivityId) {
-    const target = db.prepare('SELECT actor_id FROM ticket_activity WHERE id = ? AND ticket_id = ?').get(replyToActivityId, ticketId);
-    if (target && target.actor_id && target.actor_id !== senderId) return target.actor_id;
-  }
-  const latest = db.prepare(
-    `SELECT actor_id FROM ticket_activity
-     WHERE ticket_id = ? AND actor_id IS NOT NULL AND actor_id != ? AND type IN ('note', 'attachment')
-     ORDER BY id DESC LIMIT 1`
-  ).get(ticketId, senderId);
-  return latest ? latest.actor_id : null;
-}
-
 function ticketConversationParticipants(ticketId, senderId) {
   const ticket = db.prepare('SELECT created_by, assignee_id FROM tickets WHERE id = ?').get(ticketId);
+  const assignees = db.prepare('SELECT user_id FROM ticket_assignees WHERE ticket_id = ?').all(ticketId)
+    .map((row) => row.user_id);
   const messageAuthors = db.prepare(
     `SELECT DISTINCT actor_id AS user_id FROM ticket_activity
      WHERE ticket_id = ? AND actor_id IS NOT NULL AND type IN ('note', 'attachment')`
@@ -190,13 +179,14 @@ function ticketConversationParticipants(ticketId, senderId) {
   return [...new Set([
     ticket?.created_by,
     ticket?.assignee_id,
+    ...assignees,
     ...messageAuthors,
     ...subscribers,
   ].filter((userId) => userId && userId !== senderId))];
 }
 
 function addActivity(ticketId, actor, type, text, message, {
-  excludeNotificationUserIds = [], replyToActivityId = null, idempotencyKey = null, directReply = false,
+  excludeNotificationUserIds = [], replyToActivityId = null, idempotencyKey = null, conversationMessage = false,
 } = {}) {
   if (idempotencyKey) {
     const existing = db.prepare(
@@ -212,7 +202,7 @@ function addActivity(ticketId, actor, type, text, message, {
   const activityId = Number(result.lastInsertRowid);
 
   const ticket = db.prepare('SELECT number, title FROM tickets WHERE id = ?').get(ticketId);
-  if (replyToActivityId || directReply) {
+  if (conversationMessage && (type === 'note' || type === 'attachment')) {
     const mentionedUsers = findMentionedUsers([text, message].filter(Boolean).join('\n'))
       .filter((u) => !actor || u.id !== actor.id);
     const mentionedIds = new Set(mentionedUsers.map((u) => u.id));
@@ -224,26 +214,16 @@ function addActivity(ticketId, actor, type, text, message, {
         activityId, null, idempotencyKey);
     }
 
-    if (actor && ADMIN_ROLES.includes(actor.role)) {
-      const recipients = ticketConversationParticipants(ticketId, actor.id)
-        .filter((userId) => !mentionedIds.has(userId));
-      if (recipients.length) {
-        const preview = String(message || text).trim().slice(0, 160);
-        notify(recipients, ticketId, 'reply',
-          `${actor.name} sent a message in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
-          `${preview}${preview.length === 160 ? '…' : ''}`, activityId, null, idempotencyKey);
-      }
-    } else if (!mentionedUsers.length) {
-      const recipientId = directReplyRecipient(ticketId, actor ? actor.id : null, replyToActivityId);
-      if (recipientId) {
-        const preview = String(message || text).trim().slice(0, 160);
-        notify([recipientId], ticketId, 'reply',
-          `${actor ? actor.name : 'System'} replied in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
-          `${preview}${preview.length === 160 ? '…' : ''}`, activityId, null, idempotencyKey);
-      }
+    const recipients = ticketConversationParticipants(ticketId, actor ? actor.id : null)
+      .filter((userId) => !mentionedIds.has(userId));
+    if (recipients.length) {
+      const preview = String(message || text).trim().slice(0, 160);
+      notify(recipients, ticketId, 'reply',
+        `${actor ? actor.name : 'System'} sent a message in ${ticket ? ticket.number : `ticket ${ticketId}`}`,
+        `${preview}${preview.length === 160 ? '…' : ''}`, activityId, null, idempotencyKey);
     }
   } else {
-    // Live updates for subscribers and recognized mentions, but never for an explicit direct reply.
+    // Live updates for subscribers and recognized mentions on non-message activity.
     const mentionedUsers = findMentionedUsers([text, message].filter(Boolean).join('\n'))
       .filter((u) => !actor || u.id !== actor.id);
     const mentionIds = mentionedUsers.map((u) => u.id);
@@ -262,6 +242,22 @@ function addActivity(ticketId, actor, type, text, message, {
     }
   }
   return activityId;
+}
+
+function promoteClosureRequestOnReviewOpen(user, ticketId) {
+  const ticket = db.prepare(
+    `SELECT id, number, status, created_by, close_requested_at FROM tickets WHERE id = ?`
+  ).get(ticketId);
+  if (!ticket || ticket.created_by !== user.id || ticket.status !== 'Open' || !ticket.close_requested_at) return false;
+
+  const timestamp = now();
+  db.prepare(
+    `UPDATE tickets SET status = 'Pending close', resolved_at = COALESCE(resolved_at, ?),
+       close_requested_at = NULL, close_requested_by = NULL, pending_until = NULL, updated_at = ? WHERE id = ?`
+  ).run(timestamp, timestamp, ticketId);
+  addActivity(ticketId, user, 'status', 'State changed Open → Pending close after creator opened closure review');
+  audit(actorRef(user), 'ticket.close_review.open', 'ticket', ticketId, { number: ticket.number }, null);
+  return true;
 }
 
 function notify(userIds, ticketId, type, title, body, activityId = null, extraIdempotencyKey = null, legacyIdempotencyKey = null) {
@@ -309,6 +305,7 @@ function ticketPublic(row, { withActivity = false } = {}) {
     impact: row.impact,
     severity: row.severity,
     status: row.status,
+    closeRequestPending: Boolean(row.close_requested_at),
     pendingUntil: row.pending_until || null,
     source: row.source,
     team: row.team,
@@ -381,6 +378,48 @@ function ticketScopeClause(user, alias = 't') {
   }
   // Customer / Client: no ticket access yet.
   return { sql: '1=0', params: [] };
+}
+
+function slaPerformanceForUser(user) {
+  const scope = ticketScopeClause(user, 't');
+  const rows = db.prepare(
+    `SELECT t.id, t.number, t.title, t.severity, t.status, t.created_at, t.resolved_at, dc.name AS data_centre_name
+     FROM tickets t LEFT JOIN data_centres dc ON dc.id = t.data_centre_id
+     WHERE (${scope.sql}) AND t.resolved_at IS NOT NULL ORDER BY t.resolved_at DESC`
+  ).all(...scope.params);
+  const policy = getSetting('sla', {});
+  const tickets = rows.map((row) => {
+    const elapsedMs = Math.max(0, new Date(row.resolved_at).getTime() - new Date(row.created_at).getTime());
+    const durationMinutes = Math.round(elapsedMs / 60000);
+    const resolveMinutes = Number(policy[row.severity]?.resolve);
+    const withinSla = Number.isFinite(resolveMinutes) && durationMinutes <= resolveMinutes;
+    return {
+      id: row.id, number: row.number, title: row.title, severity: row.severity, status: row.status,
+      dataCentreName: row.data_centre_name || '–', createdAt: row.created_at, resolvedAt: row.resolved_at,
+      durationMinutes, targetMinutes: Number.isFinite(resolveMinutes) ? resolveMinutes : null, withinSla,
+    };
+  });
+  const met = tickets.filter((ticket) => ticket.withinSla).length;
+  const durationTotalMs = rows.reduce((sum, row) => sum + Math.max(0, new Date(row.resolved_at).getTime() - new Date(row.created_at).getTime()), 0);
+  const bySeverity = ['P1', 'P2', 'P3', 'P4'].map((severity) => {
+    const items = tickets.filter((ticket) => ticket.severity === severity);
+    const countMet = items.filter((ticket) => ticket.withinSla).length;
+    return {
+      severity, label: SEVERITY_LABELS[severity], resolved: items.length, met: countMet,
+      compliancePct: items.length ? Math.round((countMet / items.length) * 100) : null,
+      targetMinutes: Number(policy[severity]?.resolve) || null,
+    };
+  });
+  return {
+    summary: {
+      resolvedTotal: tickets.length, met,
+      compliancePct: tickets.length ? Math.round((met / tickets.length) * 100) : null,
+      mttrMinutes: tickets.length ? Math.round(durationTotalMs / tickets.length / 60000) : null,
+    },
+    bySeverity,
+    tickets: tickets.slice(0, 200),
+    policy,
+  };
 }
 
 function mePayload(user) {
@@ -1253,9 +1292,18 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
     if (check.error) return res.status(400).json({ error: check.error });
   }
 
-  // status
+  // status and the technician's separate closure request
   if (body.status !== undefined && body.status !== t.status) {
     if (!STATUSES.includes(body.status)) return res.status(400).json({ error: 'Invalid state' });
+    if (technician && t.close_requested_at && body.status !== 'Open') {
+      return res.status(409).json({ error: 'Wait for the ticket creator to review the pending closure request' });
+    }
+    if (body.status === 'Closed' && t.status !== 'Pending close') {
+      return res.status(409).json({ error: 'The assigned technician must submit Pending close and the creator must review it before closure' });
+    }
+    if (body.status === 'Closed' && t.created_by !== req.user.id) {
+      return res.status(403).json({ error: 'Only the ticket creator can approve and close a Pending close ticket' });
+    }
     if (technician) {
       const allowed = {
         Open: ['Pending close', 'Pending reminder'],
@@ -1269,13 +1317,21 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
     if (body.status === 'Pending close' && !(body.resolutionNotes || t.resolution_notes)) {
       return res.status(400).json({ error: 'Add resolution details before moving the ticket to Pending close' });
     }
-    changes.status = body.status;
-    if (body.status === 'Pending reminder') {
-      const until = body.pendingUntil ? new Date(body.pendingUntil) : new Date(Date.now() + 3600 * 1000);
-      if (Number.isNaN(until.getTime())) return res.status(400).json({ error: 'Invalid reminder time' });
-      changes.pendingUntil = until.toISOString();
+    if (body.status === 'Pending close' && technician && t.close_requested_at) {
+      return res.status(409).json({ error: 'A closure review request is already waiting for the ticket creator' });
     }
-    activity.push(['status', `State changed ${t.status} → ${body.status}`]);
+    if (body.status === 'Pending close' && technician) {
+      changes.closeRequest = true;
+      activity.push(['status', `${req.user.name} requested closure review`]);
+    } else {
+      changes.status = body.status;
+      if (body.status === 'Pending reminder') {
+        const until = body.pendingUntil ? new Date(body.pendingUntil) : new Date(Date.now() + 3600 * 1000);
+        if (Number.isNaN(until.getTime())) return res.status(400).json({ error: 'Invalid reminder time' });
+        changes.pendingUntil = until.toISOString();
+      }
+      activity.push(['status', `State changed ${t.status} → ${body.status}`]);
+    }
   }
 
   // Reminder time can also be changed on its own while in Pending reminder.
@@ -1318,6 +1374,10 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
   }
 
   tx(() => {
+    if (changes.closeRequest) {
+      db.prepare('UPDATE tickets SET close_requested_at = ?, close_requested_by = ?, updated_at = ? WHERE id = ?')
+        .run(now(), req.user.id, now(), t.id);
+    }
     if (changes.status !== undefined) {
       const status = changes.status;
       db.prepare('UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?').run(status, now(), t.id);
@@ -1328,6 +1388,7 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
         db.prepare('UPDATE tickets SET resolved_at = NULL, closed_at = NULL WHERE id = ?').run(t.id);
       }
       if (status === 'Closed') db.prepare('UPDATE tickets SET closed_at = ? WHERE id = ?').run(now(), t.id);
+      if (status === 'Open') db.prepare('UPDATE tickets SET close_requested_at = NULL, close_requested_by = NULL WHERE id = ?').run(t.id);
       db.prepare('UPDATE tickets SET pending_until = ? WHERE id = ?')
         .run(status === 'Pending reminder' ? (changes.pendingUntil || null) : null, t.id);
     }
@@ -1335,7 +1396,7 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
       db.prepare('UPDATE tickets SET pending_until = ?, updated_at = ? WHERE id = ?').run(changes.pendingUntil, now(), t.id);
     }
     for (const [key, value] of Object.entries(changes)) {
-      if (key === 'status' || key === 'pendingUntil') continue;
+      if (key === 'status' || key === 'pendingUntil' || key === 'closeRequest') continue;
       const column = {
         title: 'title', description: 'description', category: 'category', location: 'location',
         impact: 'impact', team: 'team', resolutionNotes: 'resolution_notes', severity: 'severity', dataCentreId: 'data_centre_id',
@@ -1354,7 +1415,30 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
         notify(added, t.id, 'assignment', `Assigned: ${t.number}`, `${t.title} - assigned by ${req.user.name}`);
       }
     }
-    for (const [type, text] of activity) addActivity(t.id, req.user, type, text);
+    let statusActivityId = null;
+    let closeRequestActivityId = null;
+    for (const [type, text] of activity) {
+      const activityId = addActivity(t.id, req.user, type, text);
+      if (type === 'status' && text.startsWith('State changed ')) statusActivityId = activityId;
+      if (type === 'status' && text.endsWith('requested closure review')) closeRequestActivityId = activityId;
+    }
+
+    if (changes.closeRequest && t.created_by && t.created_by !== req.user.id) {
+      notify([t.created_by], t.id, 'ticket_review', `Closure review needed: ${t.number}`,
+        `${req.user.name} submitted ${t.number} for closure. Open this notification to review the request; then set Closed to approve or Open to decline.`, closeRequestActivityId);
+    }
+    if (changes.status === 'Closed') {
+      const assignedTechnicians = db.prepare(
+        `SELECT DISTINCT u.id FROM users u
+         WHERE u.role = 'technician' AND (
+           u.id = ? OR EXISTS (SELECT 1 FROM ticket_assignees ta WHERE ta.ticket_id = ? AND ta.user_id = u.id)
+         )`
+      ).all(t.assignee_id, t.id).map((row) => row.id).filter((id) => id !== req.user.id);
+      if (assignedTechnicians.length) {
+        notify(assignedTechnicians, t.id, 'ticket_closed', `Ticket closed: ${t.number}`,
+          `${t.number} has been reviewed and closed by ${req.user.name}.`, statusActivityId);
+      }
+    }
   });
 
   audit(actorRef(req.user), 'ticket.update', 'ticket', t.id, changes, clientIp(req));
@@ -1375,7 +1459,7 @@ app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
   addActivity(t.id, req.user, 'note', text, null, {
     replyToActivityId,
     idempotencyKey,
-    directReply: true,
+    conversationMessage: true,
   });
   db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now(), t.id);
   res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
@@ -1430,7 +1514,7 @@ function saveTicketAttachments(ticket, user, files, req, res) {
       const activityId = addActivity(ticket.id, user, 'attachment', `Attached evidence: ${names.join(', ')}`, null, {
         replyToActivityId,
         idempotencyKey,
-        directReply: true,
+        conversationMessage: true,
       });
       const insert = db.prepare(
         `INSERT INTO attachments (id, ticket_id, activity_id, filename, mime, size, stored_name, uploaded_by, created_at)
@@ -1864,17 +1948,61 @@ app.get('/api/notifications', requireAuth, (req, res) => {
 
 app.post('/api/notifications/read', requireAuth, (req, res) => {
   const { ids, all } = req.body || {};
+  const readAt = now();
+  let openedIds = [];
+  let reviewTicketIds = [];
   if (all) {
-    db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(now(), req.user.id);
+    const unreadRows = db.prepare('SELECT id, ticket_id, type FROM notifications WHERE user_id = ? AND read_at IS NULL').all(req.user.id);
+    openedIds = unreadRows.map((row) => row.id);
+    reviewTicketIds = unreadRows.filter((row) => row.type === 'ticket_review').map((row) => row.ticket_id);
+    db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(readAt, req.user.id);
   } else if (Array.isArray(ids) && ids.length) {
-    const stmt = db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?');
-    for (const id of ids) stmt.run(now(), Number(id), req.user.id);
+    const uniqueIds = [...new Set(ids.map(Number).filter(Number.isInteger))];
+    const select = db.prepare('SELECT id, ticket_id, type, read_at FROM notifications WHERE id = ? AND user_id = ?');
+    const update = db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL');
+    for (const id of uniqueIds) {
+      const row = select.get(id, req.user.id);
+      if (!row) continue;
+      if (!row.read_at) {
+        update.run(readAt, id, req.user.id);
+        openedIds.push(id);
+      }
+      if (row.type === 'ticket_review' && row.ticket_id) reviewTicketIds.push(row.ticket_id);
+    }
   }
-  res.json({ ok: true });
+  for (const ticketId of [...new Set(reviewTicketIds)]) promoteClosureRequestOnReviewOpen(req.user, ticketId);
+  const unread = db.prepare('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL').get(req.user.id).c;
+  res.json({ ok: true, openedIds, readAt, unread });
+});
+
+app.post('/api/notifications/read-conversation', requireAuth, (req, res) => {
+  const ticketId = Number((req.body || {}).ticketId);
+  if (!Number.isInteger(ticketId) || ticketId <= 0) return res.status(400).json({ error: 'A valid ticketId is required' });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId);
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canSeeTicket(req.user, ticket)) return res.status(403).json({ error: 'No access to this ticket' });
+
+  const readAt = now();
+  const openedIds = db.prepare(
+    `SELECT id FROM notifications WHERE user_id = ? AND ticket_id = ? AND read_at IS NULL`
+  ).all(req.user.id, ticketId).map((row) => row.id);
+  if (openedIds.length) {
+    const update = db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL');
+    for (const id of openedIds) update.run(readAt, id, req.user.id);
+  }
+  const reviewed = req.user.id === ticket.created_by
+    ? promoteClosureRequestOnReviewOpen(req.user, ticketId)
+    : false;
+  const unread = db.prepare('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL').get(req.user.id).c;
+  res.json({ ok: true, openedIds, readAt, unread, closureReviewPromoted: reviewed });
 });
 
 app.get('/api/settings', requireAuth, (req, res) => {
   res.json({ sla: getSetting('sla', {}), org: getSetting('org', {}) });
+});
+
+app.get('/api/sla-performance', requireAuth, (req, res) => {
+  res.json(slaPerformanceForUser(req.user));
 });
 
 app.put('/api/settings/sla', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {

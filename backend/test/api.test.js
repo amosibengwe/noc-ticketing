@@ -247,27 +247,78 @@ async function main() {
     check('other technician does not see it', tech2Tickets.json.length === 0);
     check('other technician cannot open it directly', (await api('GET', `/api/tickets/${ticket1Id}`, undefined, tech2)).status === 403);
 
-    console.log('\n[8] Technician ticket workflow');
+    console.log('\n[8] Technician ticket workflow and conversation notifications');
     check('moving to Pending close without resolution details is rejected',
       (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close' }, tech1)).status === 400);
-    const pendingClose = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close', resolutionNotes: 'Bypass cleared, UPS back online' }, tech1);
-    check('technician sets Pending close with resolution details',
-      pendingClose.json.status === 'Pending close' && Boolean(pendingClose.json.resolvedAt));
-    check('technician cannot set Closed',
-      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, tech1)).status === 403);
-    check('technician can reopen a Pending close ticket',
+    const closeRequest = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close', resolutionNotes: 'Bypass cleared, UPS back online' }, tech1);
+    check('technician requests Pending close without changing Open status',
+      closeRequest.json.status === 'Open' && closeRequest.json.closeRequestPending && !closeRequest.json.resolvedAt);
+    check('technician cannot close before creator review',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, tech1)).status === 409);
+    check('creator cannot skip the technician Pending close request',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, eng)).status === 409);
+    const creatorNotifications = await api('GET', '/api/notifications', undefined, eng);
+    const firstReview = creatorNotifications.json.items.find((n) => n.ticketId === ticket1Id && n.type === 'ticket_review');
+    check('creator receives a closure-review notification', Boolean(firstReview && !firstReview.readAt));
+    const reviewOpened = await api('POST', '/api/notifications/read', { ids: [firstReview.id] }, eng);
+    const promoted = await api('GET', `/api/tickets/${ticket1Id}`, undefined, eng);
+    check('opening the review notification promotes the request to Pending close',
+      reviewOpened.status === 200 && promoted.json.status === 'Pending close' && !promoted.json.closeRequestPending);
+    check('a different administrator cannot approve the creator\'s closure review',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, amos)).status === 403);
+    check('technician can reopen a reviewed Pending close ticket',
       (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Open' }, tech1)).json.status === 'Open');
+
     const note = await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'Checked battery strings, all healthy' }, tech1);
-    check('technician adds an investigation note', note.status === 200 && note.json.activity.some((a) => a.type === 'note'));
+    const creatorAfterTechMessage = await api('GET', '/api/notifications', undefined, eng);
+    check('technician message notifies the other conversation participant',
+      note.status === 200 && creatorAfterTechMessage.json.items.some((n) => n.ticketId === ticket1Id && n.type === 'reply' && !n.readAt));
+    const techStream = await fetch(`${BASE}/api/notifications/stream`, { headers: { cookie: tech1 } });
+    const techStreamReader = techStream.body.getReader();
+    const streamDecoder = new TextDecoder();
+    const connectedFrame = streamDecoder.decode((await techStreamReader.read()).value || new Uint8Array());
+    const creatorMessage = await api('POST', `/api/tickets/${ticket1Id}/notes`, { text: 'Thanks, verified the UPS is stable.' }, eng);
+    const liveFrame = await Promise.race([
+      techStreamReader.read(), sleep(2000).then(() => null),
+    ]);
+    const liveText = liveFrame?.value ? streamDecoder.decode(liveFrame.value) : '';
+    await techStreamReader.cancel();
+    const techAfterCreatorMessage = await api('GET', '/api/notifications', undefined, tech1);
+    const creatorAfterOwnMessage = await api('GET', '/api/notifications', undefined, eng);
+    const creatorMessageActivity = creatorMessage.json.activity.filter((a) => a.type === 'note').at(-1);
+    check('SSE stream connects for the technician', connectedFrame.includes('event: connected'));
+    check('creator message pushes a real-time notification to the other user',
+      liveText.includes('event: notification') && liveText.includes('"type":"reply"') && liveText.includes(String(ticket1Id)));
+    check('creator reply notifies the technician',
+      creatorMessage.status === 200 && techAfterCreatorMessage.json.items.some((n) => n.ticketId === ticket1Id && n.type === 'reply' && !n.readAt));
+    check('message sender is excluded from their own notification',
+      creatorMessageActivity && !creatorAfterOwnMessage.json.items.some((n) => n.activityId === creatorMessageActivity.id));
+    const creatorOpenedConversation = await api('POST', '/api/notifications/read-conversation', { ticketId: ticket1Id }, eng);
+    const techOpenedConversation = await api('POST', '/api/notifications/read-conversation', { ticketId: ticket1Id }, tech1);
+    const creatorConversationNotifs = await api('GET', '/api/notifications', undefined, eng);
+    check('viewing a conversation marks every ticket notification Opened for that user',
+      creatorOpenedConversation.status === 200 && techOpenedConversation.status === 200
+      && creatorConversationNotifs.json.items.filter((n) => n.ticketId === ticket1Id).every((n) => Boolean(n.readAt)));
 
     const reminder = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending reminder' }, eng);
     check('Pending reminder stores a reminder time',
       reminder.json.status === 'Pending reminder' && Boolean(reminder.json.pendingUntil));
     const reminderEdit = await api('PATCH', `/api/tickets/${ticket1Id}`, { pendingUntil: '2030-01-01T10:00:00.000Z' }, eng);
     check('the reminder time can be updated on its own', reminderEdit.json.pendingUntil === '2030-01-01T10:00:00.000Z');
+    check('technician can return Pending reminder to Open unchanged',
+      (await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Open' }, tech1)).json.status === 'Open');
 
+    const finalRequest = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending close' }, tech1);
+    const finalReviewList = await api('GET', '/api/notifications', undefined, eng);
+    const finalReview = finalReviewList.json.items.find((n) => n.ticketId === ticket1Id && n.type === 'ticket_review' && !n.readAt);
+    const finalReviewOpened = await api('POST', '/api/notifications/read', { ids: [finalReview.id] }, eng);
+    const finalPendingClose = await api('GET', `/api/tickets/${ticket1Id}`, undefined, eng);
+    check('creator review opens a second closure request after Pending reminder',
+      finalRequest.json.closeRequestPending && finalReviewOpened.status === 200 && finalPendingClose.json.status === 'Pending close');
     const engClose = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Closed' }, eng);
-    check('engineer closes the ticket', engClose.json.status === 'Closed');
+    const closedNotice = await api('GET', '/api/notifications', undefined, tech1);
+    check('ticket creator closes after review and notifies the assigned technician',
+      engClose.json.status === 'Closed' && closedNotice.json.items.some((n) => n.ticketId === ticket1Id && n.type === 'ticket_closed' && !n.readAt));
 
     const techAll = await api('GET', '/api/tickets', undefined, tech1);
     check('technician All statuses means no status filter', techAll.status === 200 && techAll.json.some((t) => t.id === ticket1Id));
@@ -357,6 +408,16 @@ async function main() {
       check(`${who} dashboard responds with role ${role}`, dash.status === 200 && dash.json.role === role);
     }
     const adminDash = await api('GET', '/api/dashboard', undefined, amos);
+    const techSlaLogin = await api('POST', '/api/auth/login', { email: 'tom@test.local', password: 'TechNewPass123!' });
+    const techSla = await api('GET', '/api/sla-performance', undefined, techSlaLogin.cookie);
+    const engineerSla = await api('GET', '/api/sla-performance', undefined, eng);
+    const betaTechSla = await api('GET', '/api/sla-performance', undefined, tech2);
+    check('SLA details include resolved tickets within the technician scope',
+      techSla.status === 200 && techSla.json.tickets.some((t) => t.id === ticket1Id));
+    check('NOC engineer can view SLA details in their scope',
+      engineerSla.status === 200 && engineerSla.json.tickets.some((t) => t.id === ticket1Id));
+    check('SLA details exclude tickets outside technician data-centre assignment',
+      betaTechSla.status === 200 && betaTechSla.json.tickets.length === 0);
     const allTickets = await api('GET', '/api/tickets', undefined, amos);
     const openTickets = await api('GET', '/api/tickets?status=Open', undefined, amos);
     const resolvedList = await api('GET', '/api/tickets?resolved=1', undefined, amos);
