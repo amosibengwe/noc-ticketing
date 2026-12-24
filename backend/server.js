@@ -20,6 +20,7 @@ const {
   canWorkOnTicket, validatePassword, isRateLimited, recordFailure, clearFailures,
 } = require('./auth');
 const aiva = require('./aiva');
+const delivery = require('./delivery');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -54,7 +55,7 @@ app.use((req, res, next) => {
 });
 
 const asyncH = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-const USER_ROLES = ['super_admin', 'admin', 'noc_operator', 'technician', 'management', 'customer', 'client'];
+const USER_ROLES = ['super_admin', 'admin', 'noc_operator', 'technician', 'management', 'customer', 'client', 'supervisor'];
 const STATUSES = ['Open', 'Pending close', 'Pending reminder', 'Closed'];
 const SEVERITY_LABELS = { P1: 'Critical', P2: 'Urgent', P3: 'Warning', P4: 'Event' };
 
@@ -142,8 +143,9 @@ function userRow(row) {
     lastLoginAt: row.last_login_at,
     lastShiftStartedAt: row.last_shift_started_at || null,
     lastShiftEndedAt: row.last_shift_ended_at || null,
-    mustSetup: !row.password_hash,
+    mustSetup: row.role !== 'supervisor' && !row.password_hash,
     mustChangePassword: Boolean(row.must_change_password),
+    whatsapp: row.whatsapp || null,
     dataCentreIds: db.prepare('SELECT data_centre_id FROM user_data_centres WHERE user_id = ?')
       .all(row.id).map((r) => r.data_centre_id),
   };
@@ -322,6 +324,46 @@ function setAssignees(ticketId, userIds) {
   db.prepare('UPDATE tickets SET assignee_id = ? WHERE id = ?').run(userIds[0] || null, ticketId);
 }
 
+function parseEmailRecipients(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function ticketHasOutboundRecipients(ticketId) {
+  const row = db.prepare('SELECT email_recipients, whatsapp_number, whatsapp_recipients FROM tickets WHERE id = ?').get(ticketId);
+  if (!row) return false;
+  const emails = row.email_recipients ? JSON.parse(row.email_recipients) : [];
+  const whatsapp = row.whatsapp_recipients ? JSON.parse(row.whatsapp_recipients) : [];
+  return emails.length > 0 || whatsapp.length > 0 || Boolean(row.whatsapp_number);
+}
+
+function ticketDeliverySummary(ticketId, eventKey) {
+  const rows = db.prepare(
+    `SELECT d.channel, d.recipient, d.status, d.error
+     FROM external_message_deliveries d
+     WHERE d.ticket_id = ? AND d.event_key = ?
+       AND d.id = (
+         SELECT MAX(latest.id) FROM external_message_deliveries latest
+         WHERE latest.ticket_id = d.ticket_id AND latest.event_key = d.event_key
+           AND latest.channel = d.channel AND latest.recipient = d.recipient
+       )`
+  ).all(ticketId, eventKey).filter((row) => row.status !== 'pending');
+  return {
+    eventKey,
+    emails: rows.filter((row) => row.channel === 'email').map((row) => ({
+      recipient: row.recipient, ok: row.status === 'ok', error: row.error,
+    })),
+    whatsapp: rows.filter((row) => row.channel === 'whatsapp').map((row) => ({
+      number: row.recipient, ok: row.status === 'ok', error: row.error,
+    })),
+  };
+}
+
 function ticketPublic(row, { withActivity = false } = {}) {
   const creatorId = row.created_by || ticketCreatorId(row);
   const creatorName = row.created_by_name
@@ -357,6 +399,10 @@ function ticketPublic(row, { withActivity = false } = {}) {
     resolvedAt: row.resolved_at,
     closedAt: row.closed_at,
     resolutionNotes: row.resolution_notes || '',
+    emailRecipients: parseEmailRecipients(row.email_recipients),
+    whatsappNumber: row.whatsapp_number || null,
+    whatsappNumbers: row.whatsapp_recipients ? JSON.parse(row.whatsapp_recipients) : (row.whatsapp_number ? [row.whatsapp_number] : []),
+    supervisorId: row.supervisor_id || null,
     assignees: assigneesOf(row.id),
     taggedUsers: db.prepare(
       `SELECT u.id, u.name, u.role FROM ticket_user_tags tt JOIN users u ON u.id = tt.user_id
@@ -651,32 +697,57 @@ app.get('/api/users/technicians', requireAuth, requireRole(['noc_operator', 'adm
   })));
 });
 
+app.get('/api/supervisors', requireAuth, (req, res) => {
+  const rows = db.prepare("SELECT * FROM users WHERE role = 'supervisor' ORDER BY name").all();
+  res.json({ items: rows.map((u) => ({
+    id: u.id,
+    name: u.name,
+    email: u.email || null,
+    whatsapp: u.whatsapp || null,
+  })) });
+});
+
 app.post('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
   const body = req.body || {};
   const name = String(body.name || '').trim();
   const username = String(body.username || '').trim();
   const email = String(body.email || '').trim();
+  const whatsapp = String(body.whatsapp || '').trim();
   const role = body.role || 'technician';
-  const accountStatus = body.accountStatus || 'Active';
+  const accountStatus = role === 'supervisor' ? 'Disabled' : (body.accountStatus || 'Active');
   const password = body.password;
   let dcIds = Array.isArray(body.dataCentreIds) ? [...new Set(body.dataCentreIds)] : [];
 
-  if (!name || !username || !email) {
-    return res.status(400).json({ error: 'Full name, username and email are required' });
+  if (!name) {
+    return res.status(400).json({ error: 'Full name is required' });
   }
-  if (!USERNAME_RE.test(username)) {
-    return res.status(400).json({ error: 'Username must be 3-32 characters: letters, numbers, dot, underscore or dash' });
+  if (role !== 'supervisor') {
+    if (!username || !email) {
+      return res.status(400).json({ error: 'Full name, username and email are required' });
+    }
+    if (!USERNAME_RE.test(username)) {
+      return res.status(400).json({ error: 'Username must be 3-32 characters: letters, numbers, dot, underscore or dash' });
+    }
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+  } else {
+    if (password !== undefined && String(password) !== '') {
+      return res.status(400).json({ error: 'Supervisors cannot have passwords or login accounts' });
+    }
+    if (!email && !whatsapp) {
+      return res.status(400).json({ error: 'A supervisor needs an email and/or WhatsApp number' });
+    }
+    if (email && !EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+    if (whatsapp && !/^\+\d{7,15}$/.test(whatsapp)) return res.status(400).json({ error: 'WhatsApp number must be international format with country code, e.g. +254712345678' });
   }
-  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
   if (!USER_ROLES.includes(role)) return res.status(400).json({ error: 'Invalid role' });
   if (!ACCOUNT_STATUSES.includes(accountStatus)) return res.status(400).json({ error: 'Invalid account status' });
   if ((role === 'admin' || role === 'super_admin') && req.user.role !== 'super_admin') {
     return res.status(403).json({ error: 'Only a Super Administrator can create administrator accounts' });
   }
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) {
+  if (email && db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) {
     return res.status(409).json({ error: 'A user with that email already exists' });
   }
-  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
+  if (username && db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
     return res.status(409).json({ error: 'A user with that username already exists' });
   }
 
@@ -705,13 +776,14 @@ app.post('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
     const id = newId('usr');
     db.prepare(
       `INSERT INTO users (id, name, username, email, password_hash, role, active, account_status,
-                          availability, must_change_password, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'offsite', 0, ?, ?)`
-    ).run(id, name, username, email, passwordHash, role, active, accountStatus, now(), now());
+                          availability, whatsapp, must_change_password, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'offsite', ?, 0, ?, ?)`
+    ).run(id, name, username || null, email || null, passwordHash, role, active, accountStatus, whatsapp || null, now(), now());
     const insDc = db.prepare('INSERT INTO user_data_centres (user_id, data_centre_id) VALUES (?, ?)');
     for (const dcId of dcIds) insDc.run(id, dcId);
     // New accounts always start OFF SHIFT; a setup link is only needed without a password.
-    const setup = passwordHash ? null : createSetupToken(id, 'initial', req.user.id);
+    // Supervisors never get a password, login or account activation.
+    const setup = (passwordHash || role === 'supervisor') ? null : createSetupToken(id, 'initial', req.user.id);
     return { id, setup };
   });
 
@@ -738,6 +810,31 @@ app.patch('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =>
   }
 
   const body = req.body || {};
+  if (target.role === 'supervisor') {
+    const forbidden = ['username', 'role', 'password', 'forcePasswordChange', 'active', 'accountStatus', 'availability', 'dataCentreIds'];
+    if (forbidden.some((field) => Object.prototype.hasOwnProperty.call(body, field))) {
+      return res.status(400).json({ error: 'Supervisors cannot have login, activation, password or site settings' });
+    }
+    const name = body.name === undefined ? target.name : String(body.name).trim();
+    const email = body.email === undefined ? (target.email || '') : String(body.email).trim();
+    const whatsapp = body.whatsapp === undefined ? (target.whatsapp || '') : String(body.whatsapp).trim();
+    if (!name) return res.status(400).json({ error: 'Name cannot be empty' });
+    if (!email && !whatsapp) return res.status(400).json({ error: 'A supervisor needs an email and/or WhatsApp number' });
+    if (email && !EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+    if (whatsapp && !delivery.isWhatsappNumber(whatsapp)) {
+      return res.status(400).json({ error: 'WhatsApp number must be international format with country code, e.g. +254712345678' });
+    }
+    if (email && db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email, target.id)) {
+      return res.status(409).json({ error: 'Another user already has that email' });
+    }
+    db.prepare('UPDATE users SET name = ?, email = ?, whatsapp = ?, updated_at = ? WHERE id = ?')
+      .run(name, email || null, whatsapp || null, now(), target.id);
+    audit(actorRef(req.user), 'user.update', 'user', target.id, { name, email, whatsapp }, clientIp(req));
+    return res.json(userRow(db.prepare('SELECT * FROM users WHERE id = ?').get(target.id)));
+  }
+  if (body.role === 'supervisor') {
+    return res.status(400).json({ error: 'Create a supervisor as a separate contact instead of changing an account role' });
+  }
   const fields = [];
   const params = [];
   const changes = {};
@@ -861,6 +958,7 @@ app.patch('/api/users/:id', requireAuth, requireRole(ADMIN_ROLES), (req, res) =>
 app.post('/api/users/:id/reset-access', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
   if (!target) return res.status(404).json({ error: 'User not found' });
+  if (target.role === 'supervisor') return res.status(400).json({ error: 'Supervisors do not have login accounts' });
   if (target.role === 'super_admin' && req.user.role !== 'super_admin') {
     return res.status(403).json({ error: 'Only a Super Administrator can reset a Super Administrator' });
   }
@@ -1108,6 +1206,46 @@ app.get('/api/tickets/:id', requireAuth, (req, res) => {
   res.json(ticket);
 });
 
+app.post('/api/tickets/:id/resend-outbound', requireAuth, asyncH(async (req, res) => {
+  const row = getTicketRow(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canSeeTicket(req.user, row) || !canWorkOnTicket(req.user, row)) return res.status(403).json({ error: 'No access to this ticket' });
+  const requestedEvent = String((req.body || {}).eventKey || '');
+  const failedEvents = requestedEvent
+    ? [requestedEvent]
+    : db.prepare(
+      `SELECT DISTINCT d.event_key AS eventKey, MAX(d.id) AS latestId
+       FROM external_message_deliveries d
+       WHERE d.ticket_id = ? AND d.status = 'failed'
+         AND d.id = (
+           SELECT MAX(latest.id) FROM external_message_deliveries latest
+           WHERE latest.ticket_id = d.ticket_id AND latest.event_key = d.event_key
+             AND latest.channel = d.channel AND latest.recipient = d.recipient
+         )
+       GROUP BY d.event_key ORDER BY latestId DESC`
+    ).all(row.id).map((item) => item.eventKey);
+  const events = [];
+  for (const eventKey of failedEvents) {
+    events.push(await delivery.deliverTicketOutbound(row.id, { eventKey, retryFailedOnly: true }));
+  }
+  res.json({
+    events,
+    emails: events.flatMap((item) => item.emails),
+    whatsapp: events.flatMap((item) => item.whatsapp || []),
+  });
+}));
+
+app.get('/api/tickets/:id/deliveries', requireAuth, (req, res) => {
+  const row = getTicketRow(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canSeeTicket(req.user, row)) return res.status(403).json({ error: 'No access to this ticket' });
+  const items = db.prepare(
+    `SELECT id, channel, recipient, event_key AS eventKey, status, error, created_at AS createdAt
+     FROM external_message_deliveries WHERE ticket_id = ? ORDER BY id`
+  ).all(row.id);
+  res.json(items);
+});
+
 app.post('/api/tickets/:id/subscribe', requireAuth, (req, res) => {
   const row = getTicketRow(Number(req.params.id));
   if (!row) return res.status(404).json({ error: 'Ticket not found' });
@@ -1204,8 +1342,23 @@ function validateAssignees(actor, dcId, userIds) {
   return { users };
 }
 
-app.post('/api/tickets', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
+app.post('/api/tickets', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), asyncH(async (req, res) => {
   const body = req.body || {};
+  const creationKey = String(body.requestId || req.headers['idempotency-key'] || '').trim();
+  if (creationKey && (creationKey.length < 8 || creationKey.length > 128)) {
+    return res.status(400).json({ error: 'requestId must be between 8 and 128 characters' });
+  }
+  if (creationKey) {
+    const existing = db.prepare('SELECT * FROM tickets WHERE creation_key = ?').get(creationKey);
+    if (existing) {
+      if (existing.created_by !== req.user.id) return res.status(409).json({ error: 'That requestId is already in use' });
+      return res.json({
+        ...ticketPublic(getTicketRow(existing.id), { withActivity: true }),
+        externalDeliveries: ticketDeliverySummary(existing.id, 'created'),
+        idempotentReplay: true,
+      });
+    }
+  }
   const { title, dataCentreId, description = '' } = body;
   const system = String(body.system || title || 'General').trim();
   if (!title || !dataCentreId) return res.status(400).json({ error: 'Title and data centre are required' });
@@ -1216,18 +1369,46 @@ app.post('/api/tickets', requireAuth, requireRole(['noc_operator', 'admin', 'sup
   const check = validateAssignees(req.user, dataCentreId, assigneeIds);
   if (check.error) return res.status(400).json({ error: check.error });
 
+  let emailRecipients = null;
+  if (body.emailRecipients !== undefined) {
+    if (!Array.isArray(body.emailRecipients) || !body.emailRecipients.every((r) => typeof r === 'string' && EMAIL_RE.test(r.trim()))) {
+      return res.status(400).json({ error: 'emailRecipients must be an array of valid email addresses' });
+    }
+    emailRecipients = [...new Set(body.emailRecipients.map((r) => r.trim()).filter(Boolean))];
+  }
+  let whatsappNumber = null;
+  if (body.whatsappNumber !== undefined && body.whatsappNumber !== null && String(body.whatsappNumber).trim() !== '') {
+    whatsappNumber = String(body.whatsappNumber).trim();
+    if (!/^\+\d{7,15}$/.test(whatsappNumber)) return res.status(400).json({ error: 'WhatsApp number must be international format with country code, e.g. +254712345678' });
+  }
+  const supervisor = body.supervisorId
+    ? db.prepare("SELECT id, name, email, whatsapp FROM users WHERE id = ? AND role = 'supervisor'").get(String(body.supervisorId))
+    : null;
+  if (body.supervisorId && !supervisor) return res.status(400).json({ error: 'Selected supervisor was not found' });
+  const emailSet = new Map((emailRecipients || []).map((address) => [address.toLowerCase(), address]));
+  if (supervisor && supervisor.email) emailSet.set(supervisor.email.toLowerCase(), supervisor.email);
+  const outboundEmails = [...emailSet.values()];
+  const whatsappSet = new Set(whatsappNumber ? [whatsappNumber] : []);
+  if (supervisor && supervisor.whatsapp) whatsappSet.add(supervisor.whatsapp);
+
   const id = tx(() => {
     const number = nextTicketNumber();
     const result = db.prepare(
       `INSERT INTO tickets (number, title, description, system, category, location, impact, severity, status, source, team,
-                            data_centre_id, created_by, assignee_id, aiva_alarm_id, detected_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+                            data_centre_id, created_by, assignee_id, aiva_alarm_id, detected_at, created_at, updated_at,
+                            email_recipients, whatsapp_number, whatsapp_recipients, supervisor_id, creation_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       number, String(title).trim(), String(description), String(system).trim(),
       body.category || 'Other', body.location || '', body.impact || '',
       severity, body.source || 'Manual', body.team || 'NOC Team', dataCentreId,
       req.user.id, assigneeIds[0] || null,
-      body.detectedAt || now(), now(), now()
+      body.detectedAt || now(), now(), now(),
+      JSON.stringify(outboundEmails),
+      whatsappNumber || '',
+      JSON.stringify([...whatsappSet]),
+      supervisor ? supervisor.id : null,
+      creationKey || null,
     );
     const ticketId = Number(result.lastInsertRowid);
     setAssignees(ticketId, assigneeIds);
@@ -1239,8 +1420,19 @@ app.post('/api/tickets', requireAuth, requireRole(['noc_operator', 'admin', 'sup
   });
 
   audit(actorRef(req.user), 'ticket.create', 'ticket', id, { severity, dataCentreId }, clientIp(req));
-  res.status(201).json(ticketPublic(getTicketRow(id), { withActivity: true }));
-});
+  let deliveryResults = null;
+  if (outboundEmails.length || whatsappSet.size) {
+    try {
+      deliveryResults = await delivery.deliverTicketOutbound(id);
+    } catch (err) {
+      console.error(`[delivery] Ticket ${id} delivery/logging failed:`, err.message || err);
+    }
+  }
+  const payload = ticketPublic(getTicketRow(id), { withActivity: true });
+  if (deliveryResults) payload.externalDeliveries = deliveryResults;
+  else if (outboundEmails.length || whatsappSet.size) payload.externalDeliveryError = 'Delivery could not be completed or logged; use Retry failed messages.';
+  res.status(201).json(payload);
+}));
 
 app.post('/api/tickets/from-alarms', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
   const { dataCentreId, alarmIds = [], technicianIds = [] } = req.body || {};
@@ -1305,7 +1497,7 @@ app.post('/api/tickets/from-alarms', requireAuth, requireRole(['noc_operator', '
   res.status(201).json({ created, skipped });
 });
 
-app.patch('/api/tickets/:id', requireAuth, (req, res) => {
+app.patch('/api/tickets/:id', requireAuth, asyncH(async (req, res) => {
   const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
   if (!t) return res.status(404).json({ error: 'Ticket not found' });
   if (!canWorkOnTicket(req.user, t)) return res.status(403).json({ error: 'No access to this ticket' });
@@ -1477,8 +1669,25 @@ app.patch('/api/tickets/:id', requireAuth, (req, res) => {
   });
 
   audit(actorRef(req.user), 'ticket.update', 'ticket', t.id, changes, clientIp(req));
-  res.json(ticketPublic(getTicketRow(t.id), { withActivity: true }));
-});
+  let externalDeliveries = null;
+  let externalDeliveryError = null;
+  if (changes.status !== undefined && ticketHasOutboundRecipients(t.id)) {
+    try {
+      const current = getTicketRow(t.id);
+      externalDeliveries = await delivery.deliverTicketOutbound(t.id, {
+        eventKey: `status:${current.updated_at}:${newId('evt')}`,
+        status: current.status,
+      });
+    } catch (err) {
+      console.error(`[delivery] Ticket ${t.id} status notification failed:`, err.message || err);
+      externalDeliveryError = 'Status notification could not be completed or logged.';
+    }
+  }
+  const payload = ticketPublic(getTicketRow(t.id), { withActivity: true });
+  if (externalDeliveries) payload.externalDeliveries = externalDeliveries;
+  if (externalDeliveryError) payload.externalDeliveryError = externalDeliveryError;
+  res.json(payload);
+}));
 
 app.post('/api/tickets/:id/notes', requireAuth, (req, res) => {
   const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));

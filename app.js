@@ -19,6 +19,7 @@ const ROLE_LABELS = {
   noc_operator: 'NOC Operator',
   technician: 'Technician',
   management: 'Management',
+  supervisor: 'Supervisor',
   customer: 'Customer',
   client: 'Client',
 };
@@ -56,6 +57,8 @@ const S = {
   newTicketFiles: [],
   newTicketPreviewUrls: [],
   newTicketCreatedId: null,
+  newTicketRequestId: null,
+  newTicketSubmitting: false,
   cameraTarget: 'reply',
   aiva: null,
   settings: { sla: {}, org: {} },
@@ -1380,9 +1383,8 @@ function addNewTicketFiles(files) {
 }
 
 function lockNewTicketFields(locked) {
-  ['#fTitle', '#fSite', '#fSource', '#fDetectedAt', '#fReportedBy', '#fAssignee', '#fDescription']
+  ['#fTitle', '#fSite', '#fSource', '#fDetectedAt', '#fReportedBy', '#fAssignee', '#fDescription', '#fEmailRecipients', '#fWhatsApp', '#fSupervisor', '#fSeverity']
     .forEach((selector) => { const el = $(selector); if (el) el.disabled = locked; });
-  $$('input[name="severity"]', $('#formNew')).forEach((el) => { el.disabled = locked; });
 }
 
 /* ---------- camera capture ---------- */
@@ -1449,6 +1451,9 @@ function renderTicketSide(t) {
   const canAssign = S.permissions.isAdmin || S.permissions.isOperator;
   const isCreator = Boolean(t.createdBy && S.user && t.createdBy === S.user.id);
   const assignees = t.assignees || [];
+  const hasOutboundRecipients = Boolean(
+    (t.emailRecipients || []).length || (t.whatsappNumbers || []).length || t.whatsappNumber
+  );
   let allowedStatuses = [];
   if (canModify && canAssign) {
     if (t.status === 'Pending close') {
@@ -1493,6 +1498,11 @@ function renderTicketSide(t) {
                value="${t.pendingUntil ? toLocalInput(new Date(t.pendingUntil)) : ''}" />
         <button class="btn small ghost" data-action="save-reminder" type="button">Update reminder</button>` : ''}
     </div>
+
+    ${hasOutboundRecipients && canModify ? `<div class="side-group">
+      <h3>External notifications</h3>
+      <button class="btn small ghost" data-action="resend-outbound" type="button">Retry failed messages</button>
+    </div>` : ''}
 
     <div class="side-group">
       <h3>Priority</h3>
@@ -1645,9 +1655,14 @@ async function patchTicket(payload) {
     S.ticket = await api('PATCH', `/api/tickets/${S.ticket.id}`, payload);
     renderTicketView();
     await loadTickets();
-    toast(payload.status === 'Pending close' && S.ticket.closeRequestPending
-      ? `${S.ticket.number} submitted for creator review`
-      : `${S.ticket.number} updated`);
+    const statusFailure = payload.status ? failedDeliveryRecipients(S.ticket.externalDeliveries) : [];
+    toast(statusFailure.length
+      ? `${S.ticket.number} updated; message failed for ${statusFailure.join(', ')}. Use Retry failed messages.`
+      : (S.ticket.externalDeliveryError
+        ? `${S.ticket.number} updated; ${S.ticket.externalDeliveryError}`
+        : payload.status === 'Pending close' && S.ticket.closeRequestPending
+          ? `${S.ticket.number} submitted for creator review`
+          : `${S.ticket.number} updated`));
   } catch (ex) {
     renderTicketView();
     toast(ex.message);
@@ -1987,20 +2002,20 @@ function renderUsersTable() {
             </div>
           </div>
         </td>
-        <td class="mono" style="font-size:11.5px">${esc(u.email)}</td>
+        <td class="mono" style="font-size:11.5px">${esc(u.email || u.whatsapp || '–')}</td>
         <td>${roleChip(u.role)}</td>
         <td>${dcs.length ? dcs.map((d) => `<span class="chip">${esc(d)}</span>`).join('') : '<span class="small-note">–</span>'}</td>
         <td>${shiftCell}</td>
         <td>
-          <span class="chip ${u.accountStatus === 'Active' ? 'chip-role-technician' : 'chip-inactive'}">${esc(u.accountStatus)}</span>
+          <span class="chip ${u.role !== 'supervisor' && u.accountStatus === 'Active' ? 'chip-role-technician' : 'chip-inactive'}">${u.role === 'supervisor' ? 'Contact only' : esc(u.accountStatus)}</span>
           ${u.mustSetup ? '<span class="chip">Setup pending</span>' : ''}
         </td>
         <td class="small-note">${esc(u.lastLoginAt ? timeAgo(u.lastLoginAt) : 'never')}</td>
         <td>
           <div class="row-actions">
             <button class="btn small ghost" data-user-action="edit" type="button">Edit</button>
-            <button class="btn small ghost" data-user-action="reset" type="button">Reset access</button>
-            <button class="btn small ghost" data-user-action="${u.active ? 'deactivate' : 'activate'}" type="button">${u.active ? 'Deactivate' : 'Activate'}</button>
+            ${u.role === 'supervisor' ? '' : `<button class="btn small ghost" data-user-action="reset" type="button">Reset access</button>
+            <button class="btn small ghost" data-user-action="${u.active ? 'deactivate' : 'activate'}" type="button">${u.active ? 'Deactivate' : 'Activate'}</button>`}
             <button class="btn small ghost" data-user-action="remove" type="button">Remove</button>
           </div>
         </td>
@@ -2016,7 +2031,18 @@ function renderUsersTable() {
 
 function syncUserRoleFields() {
   const isTech = $('#uRole').value === 'technician';
+  const isSupervisor = $('#uRole').value === 'supervisor';
   $('#uDcField').classList.toggle('hidden', !isTech);
+  ['#uUsernameField', '#uAccountStatusField', '#uAvailabilityField', '#uPasswordField', '#uConfirmField']
+    .forEach((selector) => $(selector).classList.toggle('hidden', isSupervisor));
+  $('#uWhatsAppField').classList.toggle('hidden', !isSupervisor);
+  $('#uUsernameRequired').classList.toggle('hidden', isSupervisor);
+  $('#uEmailRequired').classList.toggle('hidden', isSupervisor);
+  $('#uEmailField').firstChild.textContent = isSupervisor ? 'Email (optional) ' : 'Email ';
+  const existingUser = $('#uId').value ? S.users.find((u) => u.id === $('#uId').value) : null;
+  $('#uRole').disabled = Boolean(existingUser && existingUser.role === 'supervisor');
+  const supervisorOption = $('#uRole option[value="supervisor"]');
+  if (supervisorOption) supervisorOption.disabled = Boolean(existingUser && existingUser.role !== 'supervisor');
   if (!isTech) $('#uDc').value = '';
 }
 
@@ -2027,6 +2053,7 @@ function openUserModal(user) {
   $('#uName').value = user ? user.name : '';
   $('#uUsername').value = user ? user.username : '';
   $('#uEmail').value = user ? user.email : '';
+  $('#uWhatsApp').value = user ? (user.whatsapp || '') : '';
   $('#uRole').value = user ? user.role : 'technician';
   $('#uAccountStatus').value = user ? user.accountStatus : 'Active';
   $('#uPassword').value = '';
@@ -2052,20 +2079,30 @@ async function submitUserForm(e) {
   const password = $('#uPassword').value;
   const confirm = $('#uConfirm').value;
 
-  if (password !== confirm) return toast('Passwords do not match');
-  if (password && password.length < 10) return toast('Password must be at least 10 characters');
+  if (role !== 'supervisor' && password !== confirm) return toast('Passwords do not match');
+  if (role !== 'supervisor' && password && password.length < 10) return toast('Password must be at least 10 characters');
   if (role === 'technician' && !$('#uDc').value) return toast('Select a data centre for the technician');
 
   const payload = {
     name: $('#uName').value.trim(),
-    username: $('#uUsername').value.trim(),
     email: $('#uEmail').value.trim(),
     role,
-    accountStatus: $('#uAccountStatus').value,
-    dataCentreIds: role === 'technician' ? [$('#uDc').value] : [],
   };
-  if (password) payload.password = password;
-  if (!payload.name || !payload.username || !payload.email) {
+  if (role === 'supervisor') {
+    payload.whatsapp = $('#uWhatsApp').value.trim();
+    if (id) delete payload.role;
+    if (payload.email && !EMAIL_RE.test(payload.email)) return toast('Enter a valid email address');
+    if (payload.whatsapp && !/^\+\d{7,15}$/.test(payload.whatsapp)) {
+      return toast('WhatsApp number must be international format with country code, e.g. +254712345678');
+    }
+    if (!payload.email && !payload.whatsapp) return toast('A supervisor needs an email and/or WhatsApp number');
+  } else {
+    payload.username = $('#uUsername').value.trim();
+    payload.accountStatus = $('#uAccountStatus').value;
+    payload.dataCentreIds = role === 'technician' ? [$('#uDc').value] : [];
+    if (password) payload.password = password;
+  }
+  if (!payload.name || (role !== 'supervisor' && (!payload.username || !payload.email))) {
     return toast('Full name, username and email are required');
   }
 
@@ -2458,11 +2495,56 @@ async function refreshFormAssignees() {
   } catch (_) { /* no access - engineer can't create outside his DCs anyway */ }
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function failedDeliveryRecipients(result) {
+  return [
+    ...(result?.emails || []).filter((item) => !item.ok).map((item) => `email ${item.recipient}`),
+    ...(result?.whatsapp || []).filter((item) => !item.ok).map((item) => `WhatsApp ${item.number}`),
+  ];
+}
+
+function parseEmailList(value) {
+  const parts = String(value || '').split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return [];
+  for (const p of parts) if (!EMAIL_RE.test(p)) return null;
+  return [...new Map(parts.map((address) => [address.toLowerCase(), address])).values()];
+}
+
+function populateSupervisorSelect() {
+  const sel = $('#fSupervisor');
+  if (!sel) return Promise.resolve([]);
+  return api('GET', '/api/supervisors').then((data) => {
+    const items = data.items || data || [];
+    S.supervisors = items;
+    sel.innerHTML = '<option value="">None</option>' + items.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+    return items;
+  }).catch((err) => {
+    sel.innerHTML = '<option value="">None</option>';
+    toast(`Could not load supervisors: ${err.message}`);
+    return [];
+  });
+}
+
+$('#fSupervisor').addEventListener('change', () => {
+  const sel = $('#fSupervisor');
+  if (!sel) return;
+  const id = sel.value;
+  if (!id) { $('#fEmailRecipients').value = ''; $('#fWhatsApp').value = ''; return; }
+  const supervisor = (S.supervisors || []).find((item) => item.id === id);
+  if (supervisor) {
+    $('#fEmailRecipients').value = supervisor.email || '';
+    $('#fWhatsApp').value = supervisor.whatsapp || '';
+  }
+});
+
 function resetNewForm() {
   S.newTicketPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
   S.newTicketPreviewUrls = [];
   S.newTicketFiles = [];
   S.newTicketCreatedId = null;
+  S.newTicketRequestId = crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   $('#formNew').reset();
   $('#fDetectedAt').value = toLocalInput(new Date());
   $('#fReportedBy').value = S.user ? S.user.name : '';
@@ -2484,7 +2566,13 @@ function markInvalid(selector) {
 
 async function submitNewTicket(event) {
   event.preventDefault();
+  if (S.newTicketSubmitting) return;
+  S.newTicketSubmitting = true;
+  const submitButton = $('#formNew button[type="submit"]');
+  submitButton.disabled = true;
   let ticket = null;
+  let outboundDeliveries = null;
+  let outboundDeliveryError = null;
   try {
     if (S.newTicketCreatedId) {
       ticket = { id: S.newTicketCreatedId };
@@ -2492,11 +2580,25 @@ async function submitNewTicket(event) {
       const title = $('#fTitle').value.trim();
       const dataCentreId = $('#fSite').value;
       const description = $('#fDescription').value.trim();
-      if (!title || !dataCentreId || !description) {
+      const severity = $('#fSeverity') ? $('#fSeverity').value : '';
+      if (!title || !dataCentreId || !description || !severity) {
         if (!title) markInvalid('#fTitle');
         if (!dataCentreId) markInvalid('#fSite');
         if (!description) markInvalid('#fDescription');
-        toast('Fill in the required fields (title, data centre, details)');
+        if (!severity) markInvalid('#fSeverity');
+        toast('Fill in the required fields (title, data centre, details, severity)');
+        return;
+      }
+      const emailRecipients = parseEmailList($('#fEmailRecipients') ? $('#fEmailRecipients').value : '');
+      if (emailRecipients === null) {
+        toast('Enter valid email addresses (one or more, comma separated)');
+        markInvalid('#fEmailRecipients');
+        return;
+      }
+      const whatsappNumber = ($('#fWhatsApp') ? $('#fWhatsApp').value : '').trim() || null;
+      if (whatsappNumber && !/^\+\d{7,15}$/.test(whatsappNumber)) {
+        toast('WhatsApp number must be international format with country code, e.g. +254712345678');
+        markInvalid('#fWhatsApp');
         return;
       }
       const detectedValue = $('#fDetectedAt').value;
@@ -2505,11 +2607,17 @@ async function submitNewTicket(event) {
         system: title,
         dataCentreId,
         description,
-        severity: document.querySelector('input[name="severity"]:checked')?.value || 'P1',
+        severity,
         source: $('#fSource').value,
         assigneeIds: $('#fAssignee').value ? [$('#fAssignee').value] : [],
         detectedAt: detectedValue ? new Date(detectedValue).toISOString() : undefined,
+        emailRecipients,
+        whatsappNumber,
+        supervisorId: $('#fSupervisor').value || null,
+        requestId: S.newTicketRequestId,
       });
+      outboundDeliveries = ticket.externalDeliveries || null;
+      outboundDeliveryError = ticket.externalDeliveryError || null;
       S.newTicketCreatedId = ticket.id;
       lockNewTicketFields(true);
     }
@@ -2524,13 +2632,20 @@ async function submitNewTicket(event) {
     resetNewForm();
     closeModal('modalNew');
     await loadTickets();
-    toast(`Ticket ${number} created${ticket.activity?.some((a) => a.type === 'attachment') ? ' with evidence' : ''}`);
+    const failures = failedDeliveryRecipients(outboundDeliveries);
+    const deliveryWarning = failures.length
+      ? ` Message failed for ${failures.join(', ')}; use Retry failed messages.`
+      : (outboundDeliveryError ? ` ${outboundDeliveryError}` : '');
+    toast(`Ticket ${number} created${ticket.activity?.some((a) => a.type === 'attachment') ? ' with evidence' : ''}.${deliveryWarning}`);
   } catch (ex) {
     if (S.newTicketCreatedId) {
       toast(`Ticket created, but evidence upload did not finish: ${ex.message}. Retry Create Ticket to try again.`);
     } else {
       toast(ex.message);
     }
+  } finally {
+    S.newTicketSubmitting = false;
+    if (submitButton.isConnected) submitButton.disabled = false;
   }
 }
 
@@ -2869,6 +2984,25 @@ function initEvents() {
       return;
     }
     if (btn.dataset.action === 'notify') openNotify(S.ticket.id);
+    else if (btn.dataset.action === 'resend-outbound') {
+      btn.disabled = true;
+      try {
+        const result = await api('POST', `/api/tickets/${S.ticket.id}/resend-outbound`, {});
+        const failures = [
+          ...(result.emails || []).filter((item) => !item.ok).map((item) => `email ${item.recipient}`),
+          ...(result.whatsapp || []).filter((item) => !item.ok).map((item) => `WhatsApp ${item.number}`),
+        ];
+        toast(failures.length
+          ? `Message delivery still failed for ${failures.join(', ')}`
+          : (result.emails?.length || result.whatsapp?.length)
+            ? 'Failed messages resent successfully'
+            : 'There are no failed messages to resend');
+      } catch (ex) {
+        toast(`Could not resend failed messages: ${ex.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    }
     else if (btn.dataset.action === 'save-resolution') patchTicket({ resolutionNotes: $('#resolutionNotes').value.trim() });
     else if (btn.dataset.action === 'toggle-subscribe') toggleSubscribe();
     else if (btn.dataset.action === 'save-reminder') {
@@ -2900,7 +3034,7 @@ function initEvents() {
   });
 
   // New alert ticket and private evidence uploads
-  $('#btnNewTicket').addEventListener('click', () => { resetNewForm(); populateDcSelects(); openModal('modalNew'); });
+  $('#btnNewTicket').addEventListener('click', () => { resetNewForm(); populateDcSelects(); populateSupervisorSelect(); openModal('modalNew'); });
   $('#formNew').addEventListener('submit', submitNewTicket);
   $('#fSite').addEventListener('change', refreshFormAssignees);
   $('#formNew').addEventListener('input', (e) => { if (e.target.classList.contains('invalid')) e.target.classList.remove('invalid'); });

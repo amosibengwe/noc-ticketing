@@ -159,12 +159,13 @@ db.exec(`
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL,
     username      TEXT,
-    email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    email         TEXT UNIQUE COLLATE NOCASE,
     password_hash TEXT,
-    role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_operator','technician','management','customer','client')),
+    role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_operator','technician','management','customer','client','supervisor')),
     active        INTEGER NOT NULL DEFAULT 1,
     account_status TEXT NOT NULL DEFAULT 'Active',
     availability  TEXT NOT NULL DEFAULT 'offsite' CHECK (availability IN ('onsite','offsite')),
+    whatsapp      TEXT,
     must_change_password INTEGER NOT NULL DEFAULT 0,
     last_shift_started_at TEXT,
     last_shift_ended_at   TEXT,
@@ -236,7 +237,12 @@ db.exec(`
     acknowledged_at TEXT,
     resolved_at     TEXT,
     closed_at       TEXT,
-    resolution_notes TEXT NOT NULL DEFAULT ''
+    resolution_notes TEXT NOT NULL DEFAULT '',
+    email_recipients TEXT NOT NULL DEFAULT '',
+    whatsapp_number  TEXT NOT NULL DEFAULT '',
+    whatsapp_recipients TEXT NOT NULL DEFAULT '[]',
+    supervisor_id    TEXT REFERENCES users(id) ON DELETE SET NULL,
+    creation_key     TEXT
   );
 
   CREATE TABLE IF NOT EXISTS ticket_assignees (
@@ -317,6 +323,17 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS external_message_deliveries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id  INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    channel    TEXT NOT NULL,
+    recipient  TEXT,
+    event_key  TEXT NOT NULL DEFAULT 'created',
+    status     TEXT NOT NULL,
+    error      TEXT,
+    created_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS audit_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     actor_id   TEXT,
@@ -371,7 +388,7 @@ function migrateUserManagement() {
   `);
 
   // Unique usernames derived from email local-parts for existing users.
-  const missing = db.prepare("SELECT id, email FROM users WHERE username IS NULL OR username = ''").all();
+  const missing = db.prepare("SELECT id, email FROM users WHERE role != 'supervisor' AND (username IS NULL OR username = '')").all();
   if (missing.length) {
     const taken = new Set(
       db.prepare("SELECT username FROM users WHERE username IS NOT NULL AND username != ''").all()
@@ -397,7 +414,7 @@ migrateUserManagement();
 // the users table is rebuilt in place, preserving every row and id.
 function migrateRolesAndAvailability() {
   const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'users'").get()?.sql || '';
-  const needsRebuild = sql.includes("'noc_engineer'") || sql.includes("'online'");
+  const needsRebuild = sql.includes("'noc_engineer'") || sql.includes("'online'") || !sql.includes("'supervisor'");
   if (!needsRebuild) return;
 
   db.exec('PRAGMA foreign_keys = OFF');
@@ -408,12 +425,13 @@ function migrateRolesAndAvailability() {
         id            TEXT PRIMARY KEY,
         name          TEXT NOT NULL,
         username      TEXT,
-        email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        email         TEXT UNIQUE COLLATE NOCASE,
         password_hash TEXT,
-        role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_operator','technician','management','customer','client')),
+        role          TEXT NOT NULL CHECK (role IN ('super_admin','admin','noc_operator','technician','management','customer','client','supervisor')),
         active        INTEGER NOT NULL DEFAULT 1,
         account_status TEXT NOT NULL DEFAULT 'Active',
         availability  TEXT NOT NULL DEFAULT 'offsite' CHECK (availability IN ('onsite','offsite')),
+        whatsapp      TEXT,
         must_change_password INTEGER NOT NULL DEFAULT 0,
         last_shift_started_at TEXT,
         last_shift_ended_at   TEXT,
@@ -422,12 +440,13 @@ function migrateRolesAndAvailability() {
         last_login_at TEXT
       );
       INSERT INTO users_new (id, name, username, email, password_hash, role, active, account_status,
-                             availability, must_change_password, last_shift_started_at, last_shift_ended_at,
+                             availability, whatsapp, must_change_password, last_shift_started_at, last_shift_ended_at,
                              created_at, updated_at, last_login_at)
       SELECT id, name, username, email, password_hash,
              CASE role WHEN 'noc_engineer' THEN 'noc_operator' ELSE role END,
              active, account_status,
              CASE availability WHEN 'online' THEN 'onsite' WHEN 'offline' THEN 'offsite' ELSE availability END,
+             NULL,
              must_change_password, last_shift_started_at, last_shift_ended_at,
              created_at, updated_at, last_login_at
       FROM users;
@@ -520,9 +539,27 @@ function migrateTicketStates() {
   if (!cols.includes('pending_until')) db.exec('ALTER TABLE tickets ADD COLUMN pending_until TEXT');
   if (!cols.includes('close_requested_at')) db.exec('ALTER TABLE tickets ADD COLUMN close_requested_at TEXT');
   if (!cols.includes('close_requested_by')) db.exec('ALTER TABLE tickets ADD COLUMN close_requested_by TEXT REFERENCES users(id) ON DELETE SET NULL');
+  if (!cols.includes('email_recipients')) db.exec("ALTER TABLE tickets ADD COLUMN email_recipients TEXT NOT NULL DEFAULT ''");
+  if (!cols.includes('whatsapp_number')) db.exec("ALTER TABLE tickets ADD COLUMN whatsapp_number TEXT NOT NULL DEFAULT ''");
+  if (!cols.includes('whatsapp_recipients')) db.exec("ALTER TABLE tickets ADD COLUMN whatsapp_recipients TEXT NOT NULL DEFAULT '[]'");
+  if (!cols.includes('supervisor_id')) db.exec('ALTER TABLE tickets ADD COLUMN supervisor_id TEXT REFERENCES users(id) ON DELETE SET NULL');
+  if (!cols.includes('creation_key')) db.exec('ALTER TABLE tickets ADD COLUMN creation_key TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_creation_key ON tickets(creation_key) WHERE creation_key IS NOT NULL');
 }
 
 migrateTicketStates();
+
+function migrateExternalMessageDeliveries() {
+  const cols = db.prepare('PRAGMA table_info(external_message_deliveries)').all().map((c) => c.name);
+  if (!cols.includes('event_key')) {
+    db.exec("ALTER TABLE external_message_deliveries ADD COLUMN event_key TEXT NOT NULL DEFAULT 'created'");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_external_deliveries_ticket_event ON external_message_deliveries(ticket_id, event_key, id)');
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_external_deliveries_pending
+           ON external_message_deliveries(ticket_id, event_key, channel, recipient) WHERE status = 'pending'`);
+}
+
+migrateExternalMessageDeliveries();
 
 // v3.4 - link notifications to the activity that triggered them. The additive
 // column preserves existing notifications; the partial unique index prevents

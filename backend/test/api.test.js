@@ -78,7 +78,11 @@ function readSetupTokens() {
 
 async function main() {
   const child = spawn(process.execPath, [SERVER], {
-    env: { ...process.env, NOC_DATA_DIR: DATA_DIR, PORT: String(PORT), HOST: '127.0.0.1' },
+    env: {
+      ...process.env, NOC_DATA_DIR: DATA_DIR, PORT: String(PORT), HOST: '127.0.0.1',
+      SMTP_USER: '', SMTP_PASS: '', SMTP_FROM: '', WHATSAPP_ACCESS_TOKEN: '',
+      WHATSAPP_PHONE_NUMBER_ID: '', WHATSAPP_TEMPLATE_NAME: '',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -145,6 +149,31 @@ async function main() {
 
     check('duplicate username is rejected',
       (await api('POST', '/api/users', { name: 'Other', username: 'eve.engineer', email: 'other@test.local', role: 'noc_operator' }, amos)).status === 409);
+
+    const supervisorCreate = await api('POST', '/api/users', {
+      name: 'Sam Supervisor', email: 'sam.supervisor@test.local', whatsapp: '+15555550123', role: 'supervisor',
+    }, amos);
+    check('admin creates a contact-only supervisor without a login or setup link',
+      supervisorCreate.status === 201 && !supervisorCreate.json.setupToken
+      && !supervisorCreate.json.user.active && !supervisorCreate.json.user.mustSetup
+      && supervisorCreate.json.user.accountStatus === 'Disabled');
+    check('supervisor requires at least one notification contact',
+      (await api('POST', '/api/users', { name: 'No Contact', role: 'supervisor' }, amos)).status === 400);
+    check('only administrators can add supervisors',
+      (await api('POST', '/api/users', {
+        name: 'Unauthorized Supervisor', email: 'blocked@test.local', role: 'supervisor',
+      }, eng)).status === 403);
+    const supervisorId = supervisorCreate.json.user.id;
+    check('supervisor cannot log in', (await api('POST', '/api/auth/login', {
+      email: 'sam.supervisor@test.local', password: 'anything',
+    })).status === 401);
+    check('supervisor contacts can be edited by an admin',
+      (await api('PATCH', `/api/users/${supervisorId}`, { whatsapp: '+15555550124' }, amos)).status === 200);
+    check('supervisor cannot be activated or given a password',
+      (await api('PATCH', `/api/users/${supervisorId}`, { active: true }, amos)).status === 400
+      && (await api('POST', `/api/users/${supervisorId}/reset-access`, {}, amos)).status === 400);
+    check('supervisor contacts are available for ticket selection',
+      (await api('GET', '/api/supervisors', undefined, eng)).json.items.some((item) => item.id === supervisorId));
 
     const tech1Create = await api('POST', '/api/users', {
       name: 'Tom Technician', username: 'tom.tech', email: 'tom@test.local', role: 'technician',
@@ -234,11 +263,35 @@ async function main() {
     const ticket1 = await api('POST', '/api/tickets', {
       title: 'UPS on bypass', system: 'UPS-04', dataCentreId: alphaId,
       severity: 'P1', description: 'UPS-04 running on bypass, loss of redundancy', assigneeIds: [tech1Id],
+      emailRecipients: ['ops@example.test'], whatsappNumber: '+15555550125',
+      supervisorId, requestId: 'ticket-create-test-0001',
     }, eng);
     check('engineer creates a ticket in their DC', ticket1.status === 201);
     check('ticket has a unique number', /^NOC-\d{4}-\d{4}$/.test(ticket1.json.number));
     const ticket1Id = ticket1.json.id;
     check('ticket is assigned to the technician', ticket1.json.assigneeName === 'Tom Technician');
+    check('ticket saves supervisor and direct delivery recipients',
+      ticket1.json.supervisorId === supervisorId && ticket1.json.emailRecipients.length === 2
+      && ticket1.json.whatsappNumbers.includes('+15555550124'));
+    check('unconfigured email and WhatsApp failures do not block ticket creation',
+      ticket1.json.externalDeliveries?.emails.length === 2
+      && ticket1.json.externalDeliveries.emails.every((item) => !item.ok)
+      && ticket1.json.externalDeliveries.whatsapp.length === 2
+      && ticket1.json.externalDeliveries.whatsapp.every((item) => !item.ok));
+    const deliveryCountBeforeDuplicate = (await api('GET', `/api/tickets/${ticket1.json.id}/deliveries`, undefined, eng)).json.length;
+    const duplicateTicket = await api('POST', '/api/tickets', {
+      title: 'UPS on bypass', system: 'UPS-04', dataCentreId: alphaId,
+      severity: 'P1', description: 'UPS-04 running on bypass, loss of redundancy', assigneeIds: [tech1Id],
+      emailRecipients: ['ops@example.test'], whatsappNumber: '+15555550125',
+      supervisorId, requestId: 'ticket-create-test-0001',
+    }, eng);
+    check('repeated Create Ticket request returns the existing ticket without duplication',
+      duplicateTicket.status === 200 && duplicateTicket.json.id === ticket1.json.id && duplicateTicket.json.idempotentReplay);
+    check('repeated Create Ticket request does not create duplicate outbound messages',
+      (await api('GET', `/api/tickets/${ticket1.json.id}/deliveries`, undefined, eng)).json.length === deliveryCountBeforeDuplicate);
+    const resend = await api('POST', `/api/tickets/${ticket1.json.id}/resend-outbound`, {}, eng);
+    check('failed external messages can be retried without blocking or duplicating the ticket',
+      resend.status === 200 && resend.json.emails.length === 2 && resend.json.whatsapp.length === 2);
 
     const engTickets = await api('GET', '/api/tickets', undefined, eng);
     check('engineer sees tickets of their DC', engTickets.json.length === 1);
@@ -310,6 +363,10 @@ async function main() {
     const reminder = await api('PATCH', `/api/tickets/${ticket1Id}`, { status: 'Pending reminder' }, eng);
     check('Pending reminder stores a reminder time',
       reminder.json.status === 'Pending reminder' && Boolean(reminder.json.pendingUntil));
+    const statusDeliveries = await api('GET', `/api/tickets/${ticket1Id}/deliveries`, undefined, eng);
+    const reminderEventKey = reminder.json.externalDeliveries?.eventKey;
+    check('status changes send and log messages for the selected supervisor and other recipients',
+      statusDeliveries.status === 200 && statusDeliveries.json.filter((item) => item.eventKey === reminderEventKey).length === 4);
     const reminderEdit = await api('PATCH', `/api/tickets/${ticket1Id}`, { pendingUntil: '2030-01-01T10:00:00.000Z' }, eng);
     check('the reminder time can be updated on its own', reminderEdit.json.pendingUntil === '2030-01-01T10:00:00.000Z');
     check('creator cannot skip the technician request by moving Pending reminder to Pending close',

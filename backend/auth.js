@@ -54,7 +54,7 @@ function sessionUser(req) {
     db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
     return null;
   }
-  if (!row.active || row.account_status !== 'Active') return null;
+  if (!row.active || row.account_status !== 'Active' || row.role === 'supervisor') return null;
   return row;
 }
 

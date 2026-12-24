@@ -64,6 +64,7 @@ reset link, or remove the data volume to re-seed a fresh install (this deletes d
 | **NOC Operator** | Works across every data centre: alarm console, creates tickets from alarms, assigns ONSITE technicians, manages tickets. |
 | **Technician** | Scoped to one data centre and their assigned tickets: acknowledges, updates progress, adds notes, records resolution, and toggles their own ONSITE / OFFSITE status. Cannot create tickets. |
 | **Management** | Read-only across all tickets: can view tickets and comment on them. Cannot create, edit, assign, close or delete tickets. |
+| **Supervisor** | Contact-only role. Receives email/WhatsApp notifications for tickets on which they are selected; cannot sign in. Only administrators can create or edit supervisor contacts. |
 | **Customer / Client** | No ticket access yet - permissions are still to be defined. |
 
 All restrictions are enforced by the backend API, not just hidden in the UI.
@@ -75,6 +76,7 @@ data centres, activate/deactivate, and issue one-time access reset links.
 ```
 GET    /api/users?search=&role=&dataCentreId=&accountStatus=&page=&pageSize=
 POST   /api/users                       create (name, username, email, role, dataCentreIds, password?)
+                                         supervisors: name plus email and/or whatsapp only
 PATCH  /api/users/:id                    edit role, data centre, account status, password
 POST   /api/users/:id/reset-access       one-time setup link
 DELETE /api/users/:id                    remove or deactivate
@@ -85,6 +87,54 @@ Usernames and emails are unique. Account status (Active / Inactive / Disabled) i
 separate from shift availability; new technicians start OFF SHIFT and only
 Active + ON SHIFT technicians can be assigned tickets. Schema migration:
 `backend/migrations/002_user_management.up.sql`, rollback in `.down.sql`.
+
+### External ticket notifications
+
+The New Alert Ticket form accepts comma-, semicolon-, or whitespace-separated
+email recipients and an optional WhatsApp number in international
+`+<country-code><number>` format. Selecting a supervisor fills their saved contacts; those
+contacts are included even if additional recipients are entered. Delivery errors
+are recorded per recipient, do not roll back ticket creation, and can be retried
+from the ticket's **Retry failed messages** action. Status changes notify the
+same saved recipients.
+
+Email is sent through SMTP; configure these server environment variables:
+
+- `SMTP_HOST` (defaults to `smtp.gmail.com`)
+- `SMTP_PORT` (defaults to `587`)
+- `SMTP_SECURE` (`false` for STARTTLS on port 587; `true` for implicit TLS, commonly port 465)
+- `SMTP_USER`
+- `SMTP_PASS`
+- `SMTP_FROM` (optional; defaults to `SMTP_USER`)
+
+For Gmail, use your full Gmail address as `SMTP_USER`, enable 2-Step Verification,
+and generate a Google App Password for `SMTP_PASS` (not your regular account
+password). Keep the App Password in the untracked `.env` file or hosting secrets,
+never in source control. Gmail enforces sending limits and may restrict automated
+traffic; for production volume, use an SMTP provider suited to transactional mail.
+
+WhatsApp uses the official Meta WhatsApp Business Platform Cloud API and a
+pre-approved **utility** message template; configure:
+
+- `WHATSAPP_ACCESS_TOKEN` (a server-side system-user token with `whatsapp_business_messaging`)
+- `WHATSAPP_PHONE_NUMBER_ID` (the sending business phone-number ID)
+- `WHATSAPP_TEMPLATE_NAME`
+- `WHATSAPP_TEMPLATE_LANGUAGE` (optional; defaults to `en_US`)
+- `WHATSAPP_API_VERSION` (optional; defaults to `v22.0`)
+
+Submit an approved template whose body includes these nine text placeholders in
+order: ticket number, title, description, severity, data centre/site, creator,
+assigned technician(s), creation date/time, and current status. Keep the template
+short enough for WhatsApp's limits. The template name and language configured on
+the server must exactly match Meta's approved template. Recipients must have
+consented to WhatsApp notifications. Configure credentials in the hosting
+environment or an untracked local environment file; never commit them.
+
+For Docker Compose, export the variables in the shell or provide them through a
+local, untracked `.env` file. Live email testing requires valid SMTP credentials
+and a sender address accepted by the SMTP provider. WhatsApp testing requires test
+recipients, an enabled Meta WhatsApp Business account/number, and the approved
+template.
 
 ## Data centres
 
@@ -158,11 +208,13 @@ stops at acknowledgement; the resolve clock runs to resolution.
 ```bash
 cd backend
 node test/api.test.js
+node test/delivery.test.js
 ```
 
 The suite starts a throwaway server and covers authentication, RBAC, data-centre
 scoping, technician workflow, alarms, duplicate prevention, legacy migration and
-audit logging.
+audit logging. Delivery tests mock SMTP and Meta requests and never send external
+messages.
 
 ## Files
 

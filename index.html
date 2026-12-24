@@ -683,13 +683,27 @@
             <select id="fSite"></select>
           </label>
 
-          <fieldset class="field span-2 severity-field">
-            <legend>Severity <span class="req">*</span></legend>
-            <label><input type="radio" name="severity" value="P1" checked /> <span class="sev sev-p1">Critical</span></label>
-            <label><input type="radio" name="severity" value="P2" /> <span class="sev sev-p2">Urgent</span></label>
-            <label><input type="radio" name="severity" value="P3" /> <span class="sev sev-p3">Warning</span></label>
-            <label><input type="radio" name="severity" value="P4" /> <span class="sev sev-p4">Event</span></label>
-          </fieldset>
+          <label class="field span-2">Email recipient (optional)
+            <input id="fEmailRecipients" placeholder="one or more addresses, comma separated" />
+          </label>
+          <label class="field span-2">WhatsApp number (optional)
+            <input id="fWhatsApp" placeholder="+254712345678" />
+          </label>
+          <label class="field span-2">Supervisor (optional)
+            <select id="fSupervisor">
+              <option value="">None</option>
+            </select>
+          </label>
+
+          <label class="field span-2">Severity <span class="req">*</span>
+            <select id="fSeverity" required>
+              <option value="">Select severity…</option>
+              <option value="P1">Critical</option>
+              <option value="P2">Urgent</option>
+              <option value="P3">Warning</option>
+              <option value="P4">Event</option>
+            </select>
+          </label>
 
           <label class="field">Source
             <select id="fSource">
@@ -782,7 +796,7 @@
       <div class="modal-head">
         <div>
           <h2 id="userModalTitle">Add user</h2>
-          <p class="modal-sub">Send a one-time setup link, or set an initial password. New technicians start OFF SHIFT.</p>
+          <p class="modal-sub">Users receive a setup link or initial password. Supervisors are contact-only and never get a login.</p>
         </div>
         <button class="icon-btn" type="button" data-close="modalUser" aria-label="Close">×</button>
       </div>
@@ -792,40 +806,44 @@
           <label class="field">Full name <span class="req">*</span>
             <input id="uName" placeholder="e.g. Jane Mwangi" />
           </label>
-          <label class="field">Username <span class="req">*</span>
+          <label class="field" id="uUsernameField">Username <span class="req" id="uUsernameRequired">*</span>
             <input id="uUsername" placeholder="e.g. jane.mwangi" autocomplete="off" />
           </label>
-          <label class="field">Email <span class="req">*</span>
+          <label class="field" id="uEmailField">Email <span class="req" id="uEmailRequired">*</span>
             <input id="uEmail" type="email" placeholder="name@company.com" />
+          </label>
+          <label class="field hidden" id="uWhatsAppField">WhatsApp number
+            <input id="uWhatsApp" type="tel" placeholder="+254712345678" />
           </label>
           <label class="field">Role
             <select id="uRole">
               <option value="technician">Technician</option>
               <option value="noc_operator">NOC Operator</option>
               <option value="management">Management</option>
+              <option value="supervisor">Supervisor</option>
               <option value="customer">Customer</option>
               <option value="client">Client</option>
               <option value="admin" class="admin-only-option">Administrator</option>
               <option value="super_admin" class="admin-only-option">Super Administrator</option>
             </select>
           </label>
-          <label class="field">Account status
+          <label class="field" id="uAccountStatusField">Account status
             <select id="uAccountStatus">
               <option value="Active">Active</option>
               <option value="Inactive">Inactive</option>
               <option value="Disabled">Disabled</option>
             </select>
           </label>
-          <label class="field">Availability
+          <label class="field" id="uAvailabilityField">Availability
             <select id="uAvailability" disabled>
               <option value="offsite">OFFSITE</option>
               <option value="onsite">ONSITE</option>
             </select>
           </label>
-          <label class="field">Password (optional)
+          <label class="field" id="uPasswordField">Password (optional)
             <input id="uPassword" type="password" autocomplete="new-password" placeholder="Leave blank for setup link" />
           </label>
-          <label class="field">Confirm password
+          <label class="field" id="uConfirmField">Confirm password
             <input id="uConfirm" type="password" autocomplete="new-password" />
           </label>
           <div class="field span-2" id="uDcField">Assigned data centre
