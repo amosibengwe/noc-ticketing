@@ -10,6 +10,21 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
+// Load local .env (repo root or backend/) for variables not already set in the
+// environment. Docker Compose injects these directly; this covers running
+// `node backend/server.js` by hand. Explicit empty values are left untouched.
+try {
+  for (const envFile of [path.join(__dirname, '..', '.env'), path.join(__dirname, '.env')]) {
+    if (!fs.existsSync(envFile)) continue;
+    for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (m && !line.trim().startsWith('#') && process.env[m[1]] === undefined) {
+        process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+      }
+    }
+  }
+} catch (_) { /* .env is optional; real environment variables always win */ }
+
 const DATA_DIR = process.env.NOC_DATA_DIR || path.join(__dirname, 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -201,6 +216,12 @@ db.exec(`
     user_agent TEXT
   );
 
+  CREATE TABLE IF NOT EXISTS login_attempts (
+    rate_key          TEXT PRIMARY KEY,
+    window_started_at INTEGER NOT NULL,
+    attempt_count     INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS setup_tokens (
     id         TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -323,6 +344,15 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS push_devices (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token      TEXT NOT NULL UNIQUE,
+    platform   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS external_message_deliveries (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id  INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -332,6 +362,18 @@ db.exec(`
     status     TEXT NOT NULL,
     error      TEXT,
     created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS voice_calls (
+    id           TEXT PRIMARY KEY,
+    caller_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    callee_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticket_id    INTEGER REFERENCES tickets(id) ON DELETE SET NULL,
+    status       TEXT NOT NULL,
+    started_at   TEXT NOT NULL,
+    answered_at  TEXT,
+    ended_at     TEXT,
+    duration_sec INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS audit_log (
@@ -359,6 +401,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_activity_ticket  ON ticket_activity(ticket_id);
   CREATE INDEX IF NOT EXISTS idx_ticket_assignees ON ticket_assignees(user_id);
   CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at);
+  CREATE INDEX IF NOT EXISTS idx_push_devices_user ON push_devices(user_id);
   CREATE INDEX IF NOT EXISTS idx_audit_created    ON audit_log(created_at);
   CREATE INDEX IF NOT EXISTS idx_sessions_user    ON sessions(user_id);
 `);

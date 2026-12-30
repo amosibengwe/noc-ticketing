@@ -8,6 +8,7 @@
 
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const express = require('express');
 const multer = require('multer');
 const {
@@ -21,6 +22,8 @@ const {
 } = require('./auth');
 const aiva = require('./aiva');
 const delivery = require('./delivery');
+const push = require('./push');
+const callsModule = require('./calls');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -30,21 +33,45 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
 
+const mobileApiUrl = process.env.NOC_SERVER_URL ? new URL(process.env.NOC_SERVER_URL) : null;
+if (mobileApiUrl && (mobileApiUrl.protocol !== 'https:' || mobileApiUrl.username || mobileApiUrl.password)) {
+  throw new Error('NOC_SERVER_URL must be an HTTPS URL without embedded credentials');
+}
+const connectSources = ["'self'", ...(mobileApiUrl ? [mobileApiUrl.origin] : [])].join(' ');
+
+const nativeAppOrigins = new Set(
+  (process.env.NOC_CORS_ORIGINS || 'https://localhost,capacitor://localhost')
+    .split(',').map((origin) => origin.trim()).filter(Boolean)
+);
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  res.setHeader('Vary', 'Origin');
+  if (origin && nativeAppOrigins.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With, Idempotency-Key');
+    res.setHeader('Access-Control-Max-Age', '600');
+    if (req.method === 'OPTIONS') return res.status(204).end();
+  }
+  next();
+});
+
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
+    `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ${connectSources}; frame-ancestors 'none'`
   );
   next();
 });
 
 app.use(attachUser);
 
-// CSRF: state-changing requests must carry the app header (cannot be sent
-// cross-origin without a CORS preflight, which this server never allows).
+// CSRF: state-changing requests require the app header; cross-origin app
+// requests can send it only after the allowlisted CORS preflight above.
 app.use((req, res, next) => {
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
     if (req.headers['x-requested-with'] !== 'noc-desk') {
@@ -67,6 +94,23 @@ const MAX_BATCH_BYTES = 25 * 1024 * 1024;
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_ATTACHMENT_BYTES, files: MAX_BATCH_FILES } });
+const ANDROID_RELEASE_DIR = path.join(DATA_DIR, 'android-releases');
+const ANDROID_RELEASE_METADATA = path.join(ANDROID_RELEASE_DIR, 'latest.json');
+const MAX_ANDROID_APK_BYTES = 100 * 1024 * 1024;
+fs.mkdirSync(ANDROID_RELEASE_DIR, { recursive: true });
+const androidReleaseUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_ANDROID_APK_BYTES, files: 1 },
+});
+
+function readAndroidRelease() {
+  try {
+    return JSON.parse(fs.readFileSync(ANDROID_RELEASE_METADATA, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
 const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const ATTACHMENT_MIMES = {
   '.pdf': new Set(['application/pdf']),
@@ -305,6 +349,11 @@ function notify(userIds, ticketId, type, title, body, activityId = null, extraId
         ? db.prepare('SELECT * FROM notifications WHERE user_id = ? AND activity_id = ?').get(userId, activityId)
         : db.prepare('SELECT * FROM notifications WHERE user_id = ? AND type = ? ORDER BY id DESC LIMIT 1').get(userId, type);
       publishNotification(row);
+      if (row) {
+        push.sendNotification(db, row).catch((error) => {
+          console.error(`[push] Notification processing failed for notification ${row.id}: ${error.code || 'unknown error'}`);
+        });
+      }
     }
   }
 }
@@ -553,12 +602,76 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   clearFailures(req, email);
-  const { token } = createSession(user, req);
+  const rememberSession = Boolean(req.body?.rememberMe) && nativeAppOrigins.has(req.headers.origin);
+  const { token, days } = createSession(user, req, rememberSession);
   db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now(), user.id);
   audit(actorRef(user), 'auth.login', 'user', user.id, null, clientIp(req));
-  res.setHeader('Set-Cookie', `noc_session=${encodeURIComponent(token)}; ${cookieOptions(req)}`);
+  res.setHeader('Set-Cookie', `noc_session=${encodeURIComponent(token)}; ${cookieOptions(req, days)}`);
   res.json(mePayload(user));
 });
+
+app.get('/api/app/android/latest', requireAuth, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const release = readAndroidRelease();
+  if (!release) return res.json({ available: false });
+  res.json({
+    available: true,
+    versionCode: release.versionCode,
+    versionName: release.versionName,
+    sha256: release.sha256,
+  });
+});
+
+app.get('/api/app/android/download', requireAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const release = readAndroidRelease();
+  if (!release || !/^noc-desk-\d+\.apk$/.test(release.filename || '')) {
+    return res.status(404).json({ error: 'No Android release is available' });
+  }
+  const apkPath = path.join(ANDROID_RELEASE_DIR, release.filename);
+  if (!fs.existsSync(apkPath)) return res.status(404).json({ error: 'Android release file is missing' });
+  res.download(apkPath, `noc-desk-${release.versionName}.apk`);
+});
+
+app.post(
+  '/api/admin/android-release',
+  requireAuth,
+  requireRole(...ADMIN_ROLES),
+  androidReleaseUpload.single('apk'),
+  (req, res) => {
+    const versionCode = Number(req.body.versionCode);
+    const versionName = String(req.body.versionName || '').trim();
+    const apk = req.file;
+    if (!Number.isSafeInteger(versionCode) || versionCode < 1 || !/^[0-9A-Za-z.+_-]{1,40}$/.test(versionName)) {
+      return res.status(400).json({ error: 'A valid Android version code and name are required' });
+    }
+    if (!apk || apk.buffer.length < 4 || apk.buffer[0] !== 0x50 || apk.buffer[1] !== 0x4b) {
+      return res.status(400).json({ error: 'A valid APK archive is required' });
+    }
+
+    const current = readAndroidRelease();
+    if (current && versionCode <= current.versionCode) {
+      return res.status(409).json({ error: 'Android version code must be greater than the current release' });
+    }
+
+    const filename = `noc-desk-${versionCode}.apk`;
+    const apkPath = path.join(ANDROID_RELEASE_DIR, filename);
+    const sha256 = crypto.createHash('sha256').update(apk.buffer).digest('hex');
+    const metadata = { versionCode, versionName, filename, sha256, publishedAt: now() };
+    const metadataTemp = `${ANDROID_RELEASE_METADATA}.${process.pid}.tmp`;
+    fs.writeFileSync(apkPath, apk.buffer, { flag: 'wx', mode: 0o600 });
+    try {
+      fs.writeFileSync(metadataTemp, JSON.stringify(metadata), { mode: 0o600 });
+      fs.renameSync(metadataTemp, ANDROID_RELEASE_METADATA);
+    } catch (error) {
+      try { fs.rmSync(apkPath, { force: true }); } catch (_) { /* preserve the publishing error */ }
+      try { fs.rmSync(metadataTemp, { force: true }); } catch (_) { /* preserve the publishing error */ }
+      throw error;
+    }
+    audit(actorRef(req.user), 'android.release.publish', 'android_release', versionCode, { versionName, sha256 });
+    res.status(201).json({ versionCode, versionName, sha256 });
+  }
+);
 
 app.post('/api/auth/logout', (req, res) => {
   if (req.user) audit(actorRef(req.user), 'auth.logout', 'user', req.user.id, null, clientIp(req));
@@ -675,7 +788,7 @@ app.get('/api/users', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
   res.json(users);
 });
 
-app.get('/api/users/technicians', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin']), (req, res) => {
+app.get('/api/users/technicians', requireAuth, requireRole(['noc_operator', 'admin', 'super_admin', 'technician']), (req, res) => {
   const { dataCentreId } = req.query;
   if (!dataCentreId) return res.status(400).json({ error: 'dataCentreId is required' });
   if (!canAccessDataCentre(req.user, dataCentreId)) return res.status(403).json({ error: 'No access to that data centre' });
@@ -684,7 +797,7 @@ app.get('/api/users/technicians', requireAuth, requireRole(['noc_operator', 'adm
     `SELECT u.* FROM users u
      JOIN user_data_centres udc ON udc.user_id = u.id
      WHERE udc.data_centre_id = ? AND u.role = 'technician' AND u.active = 1 AND u.account_status = 'Active'
-     ORDER BY u.name`
+     ORDER BY CASE WHEN u.availability = 'onsite' THEN 0 ELSE 1 END, u.name`
   ).all(dataCentreId);
 
   const workload = db.prepare(
@@ -1017,6 +1130,7 @@ function setShift(req, res, shift) {
   }
 
   const ts = now();
+  const switchingOnsite = shift === 'ONSITE' && row.availability !== 'onsite';
   if (shift === 'ONSITE') {
     db.prepare("UPDATE users SET availability = 'onsite', last_shift_started_at = ?, updated_at = ? WHERE id = ?")
       .run(ts, ts, req.user.id);
@@ -1024,8 +1138,21 @@ function setShift(req, res, shift) {
     db.prepare("UPDATE users SET availability = 'offsite', last_shift_ended_at = ?, updated_at = ? WHERE id = ?")
       .run(ts, ts, req.user.id);
   }
+  let assignmentReminders = 0;
+  if (switchingOnsite) {
+    const unreadAssignments = db.prepare(
+      `SELECT n.* FROM notifications n
+       JOIN ticket_assignees ta ON ta.ticket_id = n.ticket_id AND ta.user_id = n.user_id
+       WHERE n.user_id = ? AND n.type = 'assignment' AND n.read_at IS NULL
+       ORDER BY n.id`
+    ).all(req.user.id);
+    for (const notification of unreadAssignments) {
+      publishNotification(notification);
+      assignmentReminders += 1;
+    }
+  }
   audit(actorRef(req.user), 'user.shift', 'user', req.user.id, { shift }, clientIp(req));
-  res.json({ ok: true, availability: shift });
+  res.json({ ok: true, availability: shift, assignmentReminders });
 }
 
 app.post('/api/users/me/shift', requireAuth, (req, res) => {
@@ -1039,6 +1166,31 @@ app.post('/api/users/me/availability', requireAuth, (req, res) => {
     ? 'ONSITE'
     : ['offsite', 'offline', 'OFF_SHIFT', 'OFFSITE'].includes(value) ? 'OFFSITE' : value;
   setShift(req, res, shift);
+});
+
+app.post('/api/push/devices', requireAuth, (req, res) => {
+  const body = req.body || {};
+  const token = typeof body.token === 'string' ? body.token.trim() : '';
+  if (token.length < 32 || token.length > 8192 || /\s/.test(token)) {
+    return res.status(400).json({ error: 'A valid push registration token is required' });
+  }
+  if (body.platform !== 'android') {
+    return res.status(400).json({ error: 'Only Android push devices are supported' });
+  }
+  const timestamp = now();
+  db.prepare(
+    `INSERT INTO push_devices (user_id, token, platform, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform, updated_at = excluded.updated_at`
+  ).run(req.user.id, token, body.platform, timestamp, timestamp);
+  res.status(204).end();
+});
+
+app.delete('/api/push/devices', requireAuth, (req, res) => {
+  const token = typeof (req.body || {}).token === 'string' ? req.body.token.trim() : '';
+  if (!token || token.length > 8192) return res.status(400).json({ error: 'Push registration token is required' });
+  db.prepare('DELETE FROM push_devices WHERE user_id = ? AND token = ?').run(req.user.id, token);
+  res.json({ ok: true });
 });
 
 /* ============================================================
@@ -1333,10 +1485,10 @@ function validateAssignees(actor, dcId, userIds) {
     return { error: 'One of the selected users does not exist or is not active' };
   }
   for (const u of users) {
+    if (u.role !== 'technician') return { error: 'Incidents can only be assigned to technicians' };
     if (u.role === 'technician') {
       const inDc = db.prepare('SELECT 1 FROM user_data_centres WHERE user_id = ? AND data_centre_id = ?').get(u.id, dcId);
       if (!inDc) return { error: `${u.name} is not assigned to this data centre` };
-      if (u.availability !== 'onsite') return { error: `${u.name} is OFFSITE and cannot be assigned` };
     }
   }
   return { users };
@@ -1512,7 +1664,6 @@ app.patch('/api/tickets/:id', requireAuth, asyncH(async (req, res) => {
   // assignees
   let newAssigneeIds = null;
   if (body.assigneeIds !== undefined || body.assigneeId !== undefined) {
-    if (technician) return res.status(403).json({ error: 'Technicians cannot reassign tickets' });
     newAssigneeIds = Array.isArray(body.assigneeIds) ? body.assigneeIds : body.assigneeId ? [body.assigneeId] : [];
     const check = validateAssignees(req.user, t.data_centre_id, newAssigneeIds);
     if (check.error) return res.status(400).json({ error: check.error });
@@ -2179,6 +2330,246 @@ app.get('/api/notifications/stream', requireAuth, (req, res) => {
   });
 });
 
+/* ---------- voice calls (WebRTC signalling over the SSE channel) ---------- */
+
+const activeCalls = new Map(); // callId -> session
+const activeCallByUser = new Map(); // userId -> callId
+const RING_TIMEOUT_MS = 45000;
+
+function publishCallEvent(userId, event, payload) {
+  const data = JSON.stringify({ event, ...payload });
+  for (const res of sseClients.get(userId) || []) {
+    try { res.write(`event: call\ndata: ${data}\n\n`); } catch (_) { /* client disconnected */ }
+  }
+}
+
+function callSessionPublic(session) {
+  return {
+    id: session.id,
+    callId: session.id,
+    callerId: session.callerId,
+    callerName: session.callerName,
+    calleeId: session.calleeId,
+    calleeName: session.calleeName,
+    ticketId: session.ticketId,
+    ticketNumber: session.ticketNumber,
+    status: session.status,
+    startedAt: session.startedAt,
+    answeredAt: session.answeredAt || null,
+  };
+}
+
+function finishCall(session, status) {
+  if (!session || session.finished) return;
+  session.finished = true;
+  session.status = status;
+  if (session.ringTimer) clearTimeout(session.ringTimer);
+  activeCalls.delete(session.id);
+  if (activeCallByUser.get(session.callerId) === session.id) activeCallByUser.delete(session.callerId);
+  if (activeCallByUser.get(session.calleeId) === session.id) activeCallByUser.delete(session.calleeId);
+
+  const endedAt = now();
+  const durationSec = session.answeredAt
+    ? Math.max(0, Math.floor((new Date(endedAt) - new Date(session.answeredAt)) / 1000))
+    : 0;
+  db.prepare('UPDATE voice_calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ?')
+    .run(status, endedAt, durationSec, session.id);
+
+  const eventName = status === 'declined' ? 'declined' : 'ended';
+  const payload = { callId: session.id, status, durationSec };
+  publishCallEvent(session.callerId, eventName, payload);
+  publishCallEvent(session.calleeId, eventName, payload);
+  push.sendCallUpdate(db, session.callerId, session, status).catch(() => {});
+  push.sendCallUpdate(db, session.calleeId, session, status).catch(() => {});
+
+  if (status === 'missed' || status === 'cancelled') {
+    notify([session.calleeId], session.ticketId, 'missed_call',
+      `Missed call from ${session.callerName}`,
+      session.ticketNumber ? `Call about ${session.ticketNumber} was not answered.` : 'Your call was not answered.');
+  }
+  audit(actorRef({ id: session.callerId, name: session.callerName }), 'call.end', 'voice_call', session.id, { status, durationSec }, null);
+}
+
+function getCallSession(id) {
+  return activeCalls.get(id) || null;
+}
+
+function callParty(session, user) {
+  return session && (session.callerId === user.id || session.calleeId === user.id);
+}
+
+app.get('/api/calls/ice-servers', requireAuth, asyncH(async (req, res) => {
+  const { iceServers, turnConfigured } = await callsModule.getIceServers();
+  res.json({ iceServers, turnConfigured });
+}));
+
+app.get('/api/calls/history', requireAuth, (req, res) => {
+  const rows = db.prepare(
+    `SELECT vc.*, cu.name AS caller_name, ce.name AS callee_name, t.number AS ticket_number
+     FROM voice_calls vc
+     JOIN users cu ON cu.id = vc.caller_id
+     JOIN users ce ON ce.id = vc.callee_id
+     LEFT JOIN tickets t ON t.id = vc.ticket_id
+     WHERE vc.caller_id = ? OR vc.callee_id = ?
+     ORDER BY vc.started_at DESC LIMIT 50`
+  ).all(req.user.id, req.user.id);
+  res.json(rows.map((r) => ({
+    id: r.id, callerId: r.caller_id, callerName: r.caller_name,
+    calleeId: r.callee_id, calleeName: r.callee_name,
+    ticketId: r.ticket_id, ticketNumber: r.ticket_number,
+    status: r.status, startedAt: r.started_at, answeredAt: r.answered_at,
+    endedAt: r.ended_at, durationSec: r.duration_sec,
+    direction: r.caller_id === req.user.id ? 'outgoing' : 'incoming',
+    otherPartyName: r.caller_id === req.user.id ? r.callee_name : r.caller_name,
+  })));
+});
+
+app.post('/api/calls', requireAuth, asyncH(async (req, res) => {
+  const body = req.body || {};
+  const calleeId = String(body.calleeId || '');
+  const ticketId = body.ticketId == null ? null : Number(body.ticketId);
+  if (!calleeId) return res.status(400).json({ error: 'calleeId is required' });
+  if (!ticketId) return res.status(400).json({ error: 'ticketId is required' });
+  if (calleeId === req.user.id) return res.status(400).json({ error: 'You cannot call yourself' });
+
+  const ticket = getTicketRow(ticketId);
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+  if (!canSeeTicket(req.user, ticket)) return res.status(403).json({ error: 'No access to this ticket' });
+
+  const callee = db.prepare('SELECT * FROM users WHERE id = ?').get(calleeId);
+  if (!callee || !callee.active || (callee.account_status || 'Active') !== 'Active') {
+    return res.status(400).json({ error: 'That user cannot receive calls' });
+  }
+  const participants = new Set([
+    ...ticketConversationParticipants(ticketId, null),
+    ...db.prepare('SELECT user_id FROM ticket_user_tags WHERE ticket_id = ?').all(ticketId).map((r) => r.user_id),
+  ]);
+  const calleeEligible = canSeeTicket(callee, ticket) && (
+    participants.has(calleeId) || isAdmin(callee) || callee.role === 'noc_operator'
+  );
+  if (!calleeEligible) return res.status(403).json({ error: 'That user is not part of this conversation' });
+
+  if (activeCallByUser.has(req.user.id)) {
+    return res.status(409).json({ error: 'You are already in a call' });
+  }
+
+  const startedAt = now();
+  if (activeCallByUser.has(calleeId)) {
+    const busyId = newId('call');
+    db.prepare(
+      `INSERT INTO voice_calls (id, caller_id, callee_id, ticket_id, status, started_at, ended_at, duration_sec)
+       VALUES (?, ?, ?, ?, 'busy', ?, ?, 0)`
+    ).run(busyId, req.user.id, calleeId, ticketId, startedAt, startedAt);
+    publishCallEvent(req.user.id, 'busy', { callId: busyId, calleeId });
+    return res.json({ status: 'busy', callId: busyId });
+  }
+
+  const id = newId('call');
+  const session = {
+    id,
+    callerId: req.user.id,
+    callerName: req.user.name,
+    calleeId,
+    calleeName: callee.name,
+    ticketId,
+    ticketNumber: ticket.number,
+    status: 'ringing',
+    startedAt,
+    answeredAt: null,
+    finished: false,
+    ringTimer: null,
+  };
+  db.prepare(
+    `INSERT INTO voice_calls (id, caller_id, callee_id, ticket_id, status, started_at)
+     VALUES (?, ?, ?, ?, 'ringing', ?)`
+  ).run(id, req.user.id, calleeId, ticketId, startedAt);
+  activeCalls.set(id, session);
+  activeCallByUser.set(req.user.id, id);
+  activeCallByUser.set(calleeId, id);
+  session.ringTimer = setTimeout(() => finishCall(session, 'missed'), RING_TIMEOUT_MS);
+  session.ringTimer.unref?.();
+
+  publishCallEvent(calleeId, 'incoming_call', callSessionPublic(session));
+  push.sendIncomingCall(db, calleeId, session).catch(() => {});
+  audit(actorRef(req.user), 'call.start', 'voice_call', id, { calleeId, ticketId }, clientIp(req));
+  res.status(201).json({ status: 'ringing', callId: id, ...callSessionPublic(session) });
+}));
+
+app.post('/api/calls/:id/signal', requireAuth, (req, res) => {
+  const session = getCallSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Call not found' });
+  if (!callParty(session, req.user)) return res.status(403).json({ error: 'Not part of this call' });
+  if (session.finished) return res.status(410).json({ error: 'Call has ended' });
+  const { kind, payload } = req.body || {};
+  if (!['offer', 'answer', 'candidate'].includes(kind)) return res.status(400).json({ error: 'Invalid signal kind' });
+  if (kind === 'offer' && req.user.id !== session.callerId && !(req.user.id === session.calleeId && session.status === 'accepted')) {
+    return res.status(403).json({ error: 'Only the caller sends offers' });
+  }
+  if (kind === 'answer' && req.user.id !== session.calleeId) return res.status(403).json({ error: 'Only the callee sends answers' });
+  if (kind === 'answer' && session.status !== 'accepted') return res.status(409).json({ error: 'Call is not accepted yet' });
+  const otherId = req.user.id === session.callerId ? session.calleeId : session.callerId;
+  publishCallEvent(otherId, 'signal', { callId: session.id, kind, payload, from: req.user.id });
+  res.json({ ok: true });
+});
+
+app.post('/api/calls/:id/accept', requireAuth, (req, res) => {
+  const session = getCallSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Call not found' });
+  if (session.calleeId !== req.user.id) return res.status(403).json({ error: 'Only the callee can accept' });
+  if (session.status !== 'ringing') return res.status(409).json({ error: 'Call is no longer ringing' });
+  session.status = 'accepted';
+  session.answeredAt = now();
+  if (session.ringTimer) clearTimeout(session.ringTimer);
+  db.prepare("UPDATE voice_calls SET status = 'accepted', answered_at = ? WHERE id = ?")
+    .run(session.answeredAt, session.id);
+  publishCallEvent(session.callerId, 'accepted', { callId: session.id });
+  push.sendCallUpdate(db, session.callerId, session, 'accepted').catch(() => {});
+  res.json(callSessionPublic(session));
+});
+
+app.post('/api/calls/:id/decline', requireAuth, (req, res) => {
+  const session = getCallSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Call not found' });
+  if (session.calleeId !== req.user.id) return res.status(403).json({ error: 'Only the callee can decline' });
+  if (session.status !== 'ringing') return res.status(409).json({ error: 'Call is no longer ringing' });
+  finishCall(session, 'declined');
+  res.json({ ok: true });
+});
+
+app.post('/api/calls/:id/end', requireAuth, (req, res) => {
+  const session = getCallSession(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Call not found' });
+  if (!callParty(session, req.user)) return res.status(403).json({ error: 'Not part of this call' });
+  if (session.status === 'ringing') {
+    finishCall(session, req.user.id === session.callerId ? 'cancelled' : 'declined');
+  } else {
+    finishCall(session, 'ended');
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/calls/:id', requireAuth, (req, res) => {
+  const row = db.prepare(
+    `SELECT vc.*, cu.name AS caller_name, ce.name AS callee_name, t.number AS ticket_number
+     FROM voice_calls vc
+     JOIN users cu ON cu.id = vc.caller_id
+     JOIN users ce ON ce.id = vc.callee_id
+     LEFT JOIN tickets t ON t.id = vc.ticket_id
+     WHERE vc.id = ?`
+  ).get(req.params.id);
+  if (!row) return res.status(404).json({ error: 'Call not found' });
+  if (row.caller_id !== req.user.id && row.callee_id !== req.user.id) {
+    return res.status(403).json({ error: 'Not part of this call' });
+  }
+  res.json({
+    id: row.id, callerId: row.caller_id, callerName: row.caller_name,
+    calleeId: row.callee_id, calleeName: row.callee_name,
+    ticketId: row.ticket_id, ticketNumber: row.ticket_number,
+    status: row.status, startedAt: row.started_at, answeredAt: row.answered_at,
+    endedAt: row.ended_at, durationSec: row.duration_sec,
+  });
+});
+
 app.get('/api/notifications', requireAuth, (req, res) => {
   const rows = db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(req.user.id);
   const unread = db.prepare('SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL').get(req.user.id).c;
@@ -2274,7 +2665,7 @@ app.get('/api/health', (_req, res) => {
 
 // Serve only the frontend bundle. A broad static root would also expose backend
 // files and private uploaded data beneath backend/data to unauthenticated users.
-for (const asset of ['app.js', 'styles.css', 'theme-init.js', 'logo-globe.png']) {
+for (const asset of ['app.js', 'styles.css', 'theme-init.js', 'mobile-config.js', 'logo-globe.png']) {
   app.get(`/${asset}`, (_req, res) => res.sendFile(path.join(ROOT, asset)));
 }
 app.get('/', (_req, res) => res.sendFile(path.join(ROOT, 'index.html')));

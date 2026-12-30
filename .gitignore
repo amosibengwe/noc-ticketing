@@ -6,5 +6,18 @@ backend/data/
 *.db-shm
 .env
 .env.*
+android/app/google-services.json
+android/key.properties
+android-web/*
+!android-web/.gitkeep
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+firebase-service-account*.json
+*-firebase-adminsdk-*.json
+*.jks
+*.keystore
+node_modules/
 
 ~$*

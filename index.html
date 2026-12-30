@@ -9,6 +9,18 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div class="brand-intro" aria-hidden="true">
+    <span class="brand-intro-globe"><img src="logo-globe.png" alt="" /></span>
+    <span class="brand-intro-wordmark"><span class="word-globo">GLOBO</span><span class="word-desk">DESK</span></span>
+  </div>
+  <div id="connectionBanner" class="connection-banner hidden" role="status" aria-live="polite">
+    <span><strong>No connection.</strong> Replies stay saved on this device until you can reconnect.</span>
+    <button id="connectionRetry" class="btn small ghost" type="button">Retry</button>
+  </div>
+  <div id="androidUpdateBanner" class="android-update-banner hidden" role="status" aria-live="polite">
+    <span><strong>Update available</strong> <span id="androidUpdateVersion"></span></span>
+    <button id="btnInstallAndroidUpdate" class="btn small primary" type="button">Update</button>
+  </div>
   <!-- ================= Authentication ================= -->
   <div id="authView" class="auth-screen hidden">
     <div class="auth-card">
@@ -659,6 +671,9 @@
         </section>
       </main>
     </div>
+    <footer class="app-footer" aria-label="Globodesk">
+      <img src="logo-globe.png" alt="Globodesk" />
+    </footer>
   </div>
 
   <!-- ================= Modals ================= -->
@@ -1029,6 +1044,7 @@
   <div id="replyNotificationPopups" class="reply-notification-popups" aria-live="polite"></div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
+  <script src="mobile-config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

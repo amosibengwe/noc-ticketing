@@ -77,12 +77,14 @@ function readSetupTokens() {
 }
 
 async function main() {
-  const child = spawn(process.execPath, [SERVER], {
-    env: {
-      ...process.env, NOC_DATA_DIR: DATA_DIR, PORT: String(PORT), HOST: '127.0.0.1',
-      SMTP_USER: '', SMTP_PASS: '', SMTP_FROM: '', WHATSAPP_ACCESS_TOKEN: '',
-      WHATSAPP_PHONE_NUMBER_ID: '', WHATSAPP_TEMPLATE_NAME: '',
-    },
+  const serverEnv = {
+    ...process.env, NOC_DATA_DIR: DATA_DIR, PORT: String(PORT), HOST: '127.0.0.1',
+    SMTP_USER: '', SMTP_PASS: '', SMTP_FROM: '', WHATSAPP_ACCESS_TOKEN: '',
+    WHATSAPP_PHONE_NUMBER_ID: '', WHATSAPP_TEMPLATE_NAME: '',
+    NOC_SERVER_URL: 'https://noc.example.test',
+  };
+  let child = spawn(process.execPath, [SERVER], {
+    env: serverEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -92,6 +94,48 @@ async function main() {
     console.log('\n[1] Health & initial administrators');
     const health = await api('GET', '/api/health');
     check('health endpoint responds', health.status === 200 && health.json.ok === true);
+    const appResponse = await fetch(BASE + '/');
+    check('mobile API origin is allowed by the app content security policy',
+      appResponse.headers.get('content-security-policy').includes("connect-src 'self' https://noc.example.test"));
+    const mobileConfigResponse = await fetch(BASE + '/mobile-config.js');
+    check('mobile API configuration is served as a frontend asset', mobileConfigResponse.status === 200);
+    const nativePreflight = await fetch(`${BASE}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://localhost',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type,x-requested-with',
+      },
+    });
+    check('native app CORS preflight allows the packaged HTTPS origin',
+      nativePreflight.status === 204 && nativePreflight.headers.get('access-control-allow-origin') === 'https://localhost'
+      && nativePreflight.headers.get('access-control-allow-credentials') === 'true');
+    const blockedPreflight = await fetch(`${BASE}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://untrusted.example',
+        'access-control-request-method': 'POST',
+      },
+    });
+    check('native app CORS rejects unlisted origins',
+      !blockedPreflight.headers.get('access-control-allow-origin'));
+
+    let failedLoginCount = 0;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      if ((await api('POST', '/api/auth/login', {
+        email: 'rate-limit@test.local', password: 'not-the-password',
+      })).status === 401) failedLoginCount += 1;
+    }
+    check('login allows ten attempts before applying the rate limit', failedLoginCount === 10);
+    const stopped = new Promise((resolve) => child.once('exit', resolve));
+    child.kill();
+    await stopped;
+    child = spawn(process.execPath, [SERVER], { env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    await waitForServer(child);
+    const limitedAfterRestart = await api('POST', '/api/auth/login', {
+      email: 'rate-limit@test.local', password: 'not-the-password',
+    });
+    check('login rate limits persist across backend restarts', limitedAfterRestart.status === 429);
 
     const tokens = readSetupTokens();
     check('setup tokens exist for Amos', Boolean(tokens['amos.michael@globotech.africa']));
@@ -117,11 +161,85 @@ async function main() {
     const amosLogin = await api('POST', '/api/auth/login', { email: 'amos.michael@globotech.africa', password: 'AmosPass123!' });
     check('Amos can log in', amosLogin.status === 200 && amosLogin.json.user.name === 'Amos');
     check('Amos is Super Administrator', amosLogin.json.user.role === 'super_admin');
+    const nativeLogin = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-requested-with': 'noc-desk',
+        origin: 'https://localhost',
+        'x-forwarded-proto': 'https',
+      },
+      body: JSON.stringify({ email: 'amos.michael@globotech.africa', password: 'AmosPass123!', rememberMe: true }),
+    });
+    const nativeSetCookie = nativeLogin.headers.get('set-cookie') || '';
+    check('native cross-origin session cookie is Secure and SameSite=None',
+      nativeLogin.status === 200 && /SameSite=None/i.test(nativeSetCookie) && /;\s*Secure/i.test(nativeSetCookie));
+    check('native app sessions remain valid for ten years',
+      /Max-Age=315360000/i.test(nativeSetCookie));
+    const ignoredRememberMe = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-requested-with': 'noc-desk',
+        origin: 'https://untrusted.example',
+        'x-forwarded-proto': 'https',
+      },
+      body: JSON.stringify({ email: 'amos.michael@globotech.africa', password: 'AmosPass123!', rememberMe: true }),
+    });
+    check('persistent sessions are not enabled for non-native origins',
+      ignoredRememberMe.status === 200 && !/Max-Age=315360000/i.test(ignoredRememberMe.headers.get('set-cookie') || ''));
     const amos = amosLogin.cookie;
 
     const msangiLogin = await api('POST', '/api/auth/login', { email: 'msangiibrahim5@gmail.com', password: 'MsangiPass123!' });
     check('Msangi can log in as Super Administrator', msangiLogin.status === 200 && msangiLogin.json.user.role === 'super_admin');
     const msangi = msangiLogin.cookie;
+
+    console.log('\n[1b] Authenticated Android release updates');
+    const unauthenticatedRelease = await api('GET', '/api/app/android/latest');
+    check('Android update metadata requires sign-in', unauthenticatedRelease.status === 401);
+    const noRelease = await api('GET', '/api/app/android/latest', undefined, amos);
+    check('no release is reported before publishing', noRelease.status === 200 && noRelease.json.available === false);
+    const releaseForm = new FormData();
+    releaseForm.append('versionCode', '2');
+    releaseForm.append('versionName', '1.0.2');
+    releaseForm.append('apk', new Blob([Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01])]), 'test.apk');
+    const releaseResponse = await fetch(`${BASE}/api/admin/android-release`, {
+      method: 'POST',
+      headers: { cookie: amos, 'x-requested-with': 'noc-desk' },
+      body: releaseForm,
+    });
+    const releaseData = await releaseResponse.json();
+    check('administrator can publish a higher Android version',
+      releaseResponse.status === 201 && releaseData.versionCode === 2 && /^[a-f0-9]{64}$/.test(releaseData.sha256));
+    const publishedRelease = await api('GET', '/api/app/android/latest', undefined, amos);
+    check('signed-in users can read the latest Android version metadata',
+      publishedRelease.status === 200 && publishedRelease.json.versionCode === 2);
+    const releaseDownload = await fetch(`${BASE}/api/app/android/download`, { headers: { cookie: amos } });
+    const downloadedApk = Buffer.from(await releaseDownload.arrayBuffer());
+    check('signed-in users can download the published APK',
+      releaseDownload.status === 200 && downloadedApk.equals(Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01])));
+    const duplicateRelease = new FormData();
+    duplicateRelease.append('versionCode', '2');
+    duplicateRelease.append('versionName', '1.0.2');
+    duplicateRelease.append('apk', new Blob([Buffer.from([0x50, 0x4b, 0x03, 0x04])]), 'duplicate.apk');
+    const duplicateResponse = await fetch(`${BASE}/api/admin/android-release`, {
+      method: 'POST',
+      headers: { cookie: amos, 'x-requested-with': 'noc-desk' },
+      body: duplicateRelease,
+    });
+    check('Android releases reject duplicate or decreasing version codes', duplicateResponse.status === 409);
+    const newerRelease = new FormData();
+    newerRelease.append('versionCode', '3');
+    newerRelease.append('versionName', '1.0.3');
+    newerRelease.append('apk', new Blob([Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x02])]), 'newer.apk');
+    const newerResponse = await fetch(`${BASE}/api/admin/android-release`, {
+      method: 'POST',
+      headers: { cookie: amos, 'x-requested-with': 'noc-desk' },
+      body: newerRelease,
+    });
+    const latestAndroidRelease = await api('GET', '/api/app/android/latest', undefined, amos);
+    check('publishing a newer release atomically advances the authenticated update metadata',
+      newerResponse.status === 201 && latestAndroidRelease.json.versionCode === 3);
 
     check('wrong password is rejected',
       (await api('POST', '/api/auth/login', { email: 'amos.michael@globotech.africa', password: 'nope' })).status === 401);
@@ -146,6 +264,16 @@ async function main() {
     const engLogin = await api('POST', '/api/auth/login', { email: 'eve@test.local', password: 'Engineer123!' });
     check('NOC Engineer can log in', engLogin.status === 200 && engLogin.json.user.role === 'noc_operator');
     const eng = engLogin.cookie;
+    const restrictedRelease = new FormData();
+    restrictedRelease.append('versionCode', '4');
+    restrictedRelease.append('versionName', '1.0.4');
+    restrictedRelease.append('apk', new Blob([Buffer.from([0x50, 0x4b, 0x03, 0x04])]), 'restricted.apk');
+    const restrictedReleaseResponse = await fetch(`${BASE}/api/admin/android-release`, {
+      method: 'POST',
+      headers: { cookie: eng, 'x-requested-with': 'noc-desk' },
+      body: restrictedRelease,
+    });
+    check('only administrators can publish Android releases', restrictedReleaseResponse.status === 403);
 
     check('duplicate username is rejected',
       (await api('POST', '/api/users', { name: 'Other', username: 'eve.engineer', email: 'other@test.local', role: 'noc_operator' }, amos)).status === 409);
@@ -195,6 +323,16 @@ async function main() {
     const tech2Id = tech2Login.json.user.id;
     check('Technician 2 can log in (Beta)', tech2Login.status === 200);
 
+    const tech3Create = await api('POST', '/api/users', {
+      name: 'Oli Offline Technician', username: 'oli.offline', email: 'oli@test.local',
+      role: 'technician', dataCentreIds: [alphaId],
+    }, amos);
+    await api('POST', '/api/auth/setup', { token: tech3Create.json.setupToken, password: 'TechPass789!' });
+    const tech3Login = await api('POST', '/api/auth/login', { email: 'oli@test.local', password: 'TechPass789!' });
+    const tech3 = tech3Login.cookie;
+    const tech3Id = tech3Login.json.user.id;
+    check('offline technician can sign in and receive persisted assignments', tech3Login.status === 200);
+
     check('technician without a data centre is rejected',
       (await api('POST', '/api/users', { name: 'No DC', username: 'no.dc', email: 'nodc@test.local', role: 'technician' }, amos)).status === 400);
     check('technician with an unknown data centre is rejected',
@@ -220,6 +358,14 @@ async function main() {
     console.log('\n[4] RBAC enforcement (backend, not just buttons)');
     check('technician cannot list users', (await api('GET', '/api/users', undefined, tech1)).status === 403);
     check('technician cannot read audit log', (await api('GET', '/api/audit', undefined, tech1)).status === 403);
+    check('push device registration rejects short tokens',
+      (await api('POST', '/api/push/devices', { token: 'short', platform: 'android' }, tech1)).status === 400);
+    const pushToken = 'test-fcm-registration-token-' + 'x'.repeat(32);
+    check('authenticated technician can register an Android push device',
+      (await api('POST', '/api/push/devices', { token: pushToken, platform: 'android' }, tech1)).status === 204);
+    check('push registration token is not transferable by another account',
+      (await api('DELETE', '/api/push/devices', { token: pushToken }, tech3)).json.ok === true
+      && (await api('DELETE', '/api/push/devices', { token: pushToken }, tech1)).json.ok === true);
     check('technician cannot create official tickets',
       (await api('POST', '/api/tickets', { title: 'X', dataCentreId: alphaId, description: 'x' }, tech1)).status === 403);
     check('technician cannot create users', (await api('POST', '/api/users', { name: 'X', email: 'x@x.local', role: 'admin' }, tech1)).status === 403);
@@ -248,12 +394,17 @@ async function main() {
       shiftOn.status === 200 && shiftOn.json.availability === 'ONSITE');
     const techList = await api('GET', `/api/users/technicians?dataCentreId=${alphaId}`, undefined, eng);
     check('NOC Engineer sees the technician Active / ON SHIFT',
-      techList.status === 200 && techList.json.length === 1
+      techList.status === 200 && techList.json.length === 2
       && techList.json[0].name === 'Tom Technician'
       && techList.json[0].availability === 'ONSITE'
       && techList.json[0].accountStatus === 'Active'
       && techList.json[0].eligible === true
-      && typeof techList.json[0].activeTickets === 'number');
+      && typeof techList.json[0].activeTickets === 'number'
+      && techList.json[1].id === tech3Id
+      && techList.json[1].availability === 'OFFSITE');
+    check('technician can list technicians only in their assigned data centre',
+      (await api('GET', `/api/users/technicians?dataCentreId=${alphaId}`, undefined, tech1)).status === 200
+      && (await api('GET', `/api/users/technicians?dataCentreId=${betaId}`, undefined, tech1)).status === 403);
     check('a technician cannot toggle someone else\'s shift',
       (await api('PATCH', `/api/users/${tech1Id}`, { availability: 'ONSITE' }, tech1)).status === 403);
     check('admins cannot set shift availability for a user',
@@ -273,6 +424,21 @@ async function main() {
     check('ticket saves supervisor and direct delivery recipients',
       ticket1.json.supervisorId === supervisorId && ticket1.json.emailRecipients.length === 2
       && ticket1.json.whatsappNumbers.includes('+15555550124'));
+    const technicianReassign = await api('PATCH', `/api/tickets/${ticket1Id}`, {
+      assigneeIds: [tech1Id, tech3Id],
+    }, tech1);
+    check('assigned technician can also assign an OFFSITE technician',
+      technicianReassign.status === 200
+      && technicianReassign.json.assignees.some((assignee) => assignee.id === tech3Id));
+    const offlineAssignments = await api('GET', '/api/notifications', undefined, tech3);
+    check('OFFSITE technician receives the assignment in their persistent inbox',
+      offlineAssignments.status === 200
+      && offlineAssignments.json.items.some((item) => item.type === 'assignment' && item.ticketId === ticket1Id && !item.readAt));
+    const assignmentReminder = await api('POST', '/api/users/me/shift', { shift: 'ONSITE' }, tech3);
+    const offlineAssignmentsAfterShift = await api('GET', '/api/notifications', undefined, tech3);
+    check('switching ONSITE republishes unopened assignment without creating a duplicate notification',
+      assignmentReminder.status === 200 && assignmentReminder.json.assignmentReminders === 1
+      && offlineAssignmentsAfterShift.json.items.filter((item) => item.type === 'assignment' && item.ticketId === ticket1Id).length === 1);
     check('unconfigured email and WhatsApp failures do not block ticket creation',
       ticket1.json.externalDeliveries?.emails.length === 2
       && ticket1.json.externalDeliveries.emails.every((item) => !item.ok)

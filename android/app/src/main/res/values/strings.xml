@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">NOC Desk</string>
+    <string name="title_activity_main">NOC Desk</string>
+    <string name="package_name">africa.globotech.nocdesk</string>
+    <string name="custom_url_scheme">africa.globotech.nocdesk</string>
+</resources>

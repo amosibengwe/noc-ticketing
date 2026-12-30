@@ -1,0 +1,65 @@
+name: Android private APK release
+
+on:
+  push:
+    tags:
+      - "android-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Configure private Android build inputs
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NOC_SERVER_URL: ${{ secrets.NOC_SERVER_URL }}
+          NOC_RELEASE_EMAIL: ${{ secrets.NOC_RELEASE_EMAIL }}
+          NOC_RELEASE_PASSWORD: ${{ secrets.NOC_RELEASE_PASSWORD }}
+        run: |
+          test -n "$GOOGLE_SERVICES_JSON_BASE64"
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$NOC_SERVER_URL"
+          printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release-key.jks
+          echo "NOC_ANDROID_KEYSTORE=android/app/release-key.jks" >> "$GITHUB_ENV"
+          echo "NOC_ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "NOC_ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "NOC_ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "NOC_SERVER_URL=$NOC_SERVER_URL" >> "$GITHUB_ENV"
+          echo "NOC_RELEASE_EMAIL=$NOC_RELEASE_EMAIL" >> "$GITHUB_ENV"
+          echo "NOC_RELEASE_PASSWORD=$NOC_RELEASE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build signed Android APK
+        run: npm run mobile:release
+
+      - name: Publish APK to private GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            android/app/build/outputs/apk/release/app-release.apk \
+            --title "NOC Desk $GITHUB_REF_NAME" \
+            --notes "Private Android 8+ APK. Install only on invited devices. Future updates are published as newer android-v* releases."

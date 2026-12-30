@@ -9,6 +9,7 @@ const { db, now, hashToken, verifyPassword } = require('./db');
 
 const SESSION_COOKIE = 'noc_session';
 const SESSION_DAYS = 7;
+const REMEMBER_SESSION_DAYS = 3650;
 const ADMIN_ROLES = ['admin', 'super_admin'];
 // Roles that can read every data centre's tickets but cannot change them.
 const READ_ONLY_ROLES = ['management'];
@@ -17,19 +18,22 @@ const NO_ACCESS_ROLES = ['customer', 'client'];
 
 /* ---------- sessions ---------- */
 
-function createSession(user, req) {
+function createSession(user, req, remember = false) {
   const token = crypto.randomBytes(32).toString('base64url');
-  const expires = new Date(Date.now() + SESSION_DAYS * 24 * 3600 * 1000).toISOString();
+  const days = remember ? REMEMBER_SESSION_DAYS : SESSION_DAYS;
+  const expires = new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
   db.prepare(
     `INSERT INTO sessions (id, user_id, created_at, expires_at, ip, user_agent)
      VALUES (?, ?, ?, ?, ?, ?)`
   ).run(hashToken(token), user.id, now(), expires, req.ip || '', String(req.headers['user-agent'] || '').slice(0, 300));
-  return { token, expires };
+  return { token, expires, days };
 }
 
-function cookieOptions(req) {
+function cookieOptions(req, days = SESSION_DAYS) {
   const secure = req.secure || String(req.headers['x-forwarded-proto'] || '') === 'https';
-  return `Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 24 * 3600}${secure ? '; Secure' : ''}`;
+  const nativeAppOrigin = ['https://localhost', 'capacitor://localhost'].includes(req.headers.origin);
+  const sameSite = nativeAppOrigin ? 'None' : 'Lax';
+  return `Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${days * 24 * 3600}${secure ? '; Secure' : ''}`;
 }
 
 function parseCookies(header) {
@@ -65,33 +69,51 @@ function destroySession(req) {
 
 /* ---------- rate limiting (in-memory, per IP + email) ---------- */
 
-const attempts = new Map();
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 10;
+let lastRateLimitCleanupAt = 0;
 
 function rateLimitKey(req, email) {
-  return `${req.ip || 'unknown'}|${String(email || '').toLowerCase()}`;
+  return crypto.createHash('sha256')
+    .update(`${req.ip || 'unknown'}|${String(email || '').toLowerCase()}`)
+    .digest('hex');
 }
 
 function isRateLimited(req, email) {
-  const entry = attempts.get(rateLimitKey(req, email));
+  const timestamp = Date.now();
+  if (timestamp - lastRateLimitCleanupAt >= WINDOW_MS) {
+    db.prepare('DELETE FROM login_attempts WHERE window_started_at <= ?').run(timestamp - WINDOW_MS);
+    lastRateLimitCleanupAt = timestamp;
+  }
+  const key = rateLimitKey(req, email);
+  const entry = db.prepare('SELECT window_started_at, attempt_count FROM login_attempts WHERE rate_key = ?').get(key);
   if (!entry) return false;
-  if (Date.now() - entry.first > WINDOW_MS) {
-    attempts.delete(rateLimitKey(req, email));
+  if (timestamp - entry.window_started_at >= WINDOW_MS) {
+    db.prepare('DELETE FROM login_attempts WHERE rate_key = ?').run(key);
     return false;
   }
-  return entry.count >= MAX_ATTEMPTS;
+  return entry.attempt_count >= MAX_ATTEMPTS;
 }
 
 function recordFailure(req, email) {
-  const key = rateLimitKey(req, email);
-  const entry = attempts.get(key);
-  if (!entry || Date.now() - entry.first > WINDOW_MS) attempts.set(key, { first: Date.now(), count: 1 });
-  else entry.count += 1;
+  const timestamp = Date.now();
+  db.prepare(
+    `INSERT INTO login_attempts (rate_key, window_started_at, attempt_count)
+     VALUES (?, ?, 1)
+     ON CONFLICT(rate_key) DO UPDATE SET
+       attempt_count = CASE
+         WHEN excluded.window_started_at - login_attempts.window_started_at >= ? THEN 1
+         ELSE login_attempts.attempt_count + 1
+       END,
+       window_started_at = CASE
+         WHEN excluded.window_started_at - login_attempts.window_started_at >= ? THEN excluded.window_started_at
+         ELSE login_attempts.window_started_at
+       END`
+  ).run(rateLimitKey(req, email), timestamp, WINDOW_MS, WINDOW_MS);
 }
 
 function clearFailures(req, email) {
-  attempts.delete(rateLimitKey(req, email));
+  db.prepare('DELETE FROM login_attempts WHERE rate_key = ?').run(rateLimitKey(req, email));
 }
 
 /* ---------- express middleware ---------- */
@@ -184,6 +206,7 @@ function validatePassword(password) {
 
 module.exports = {
   SESSION_COOKIE,
+  REMEMBER_SESSION_DAYS,
   ADMIN_ROLES,
   READ_ONLY_ROLES,
   NO_ACCESS_ROLES,

@@ -19,8 +19,16 @@ services:
       - WHATSAPP_TEMPLATE_NAME=${WHATSAPP_TEMPLATE_NAME:-}
       - WHATSAPP_TEMPLATE_LANGUAGE=${WHATSAPP_TEMPLATE_LANGUAGE:-en_US}
       - WHATSAPP_API_VERSION=${WHATSAPP_API_VERSION:-v22.0}
+      - FIREBASE_SERVICE_ACCOUNT_JSON=${FIREBASE_SERVICE_ACCOUNT_JSON:-}
+      - FIREBASE_SERVICE_ACCOUNT_PATH=/run/secrets/firebase-service-account.json
+      - NOC_SERVER_URL=${NOC_SERVER_URL:-}
+      - NOC_CORS_ORIGINS=${NOC_CORS_ORIGINS:-https://localhost,capacitor://localhost}
     volumes:
       - noc-data:/data
+      - type: bind
+        source: ${FIREBASE_SERVICE_ACCOUNT_HOST_PATH}
+        target: /run/secrets/firebase-service-account.json
+        read_only: true
     restart: unless-stopped
 
 volumes:

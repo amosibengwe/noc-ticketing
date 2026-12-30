@@ -9,3 +9,7 @@ backend/node_modules
 backend/data
 backend/test
 docs
+android
+android-web
+*service-account*.json
+*-firebase-adminsdk-*.json

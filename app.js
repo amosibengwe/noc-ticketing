@@ -76,6 +76,7 @@ const S = {
   notificationEventSource: null,
   seenNotificationIds: new Set(),
   notificationPopupQueue: [],
+  androidUpdate: null,
   replyTargetActivityId: null,
   replyTargetName: '',
   modalTechs: [],
@@ -208,16 +209,33 @@ class ApiError extends Error {
   }
 }
 
+function apiUrl(path) {
+  const base = String(window.NOC_API_BASE_URL || '').trim();
+  return base ? new URL(path, base.endsWith('/') ? base : `${base}/`).toString() : path;
+}
+
+function setConnectionStatus(connected) {
+  const banner = $('#connectionBanner');
+  if (banner) banner.classList.toggle('hidden', connected);
+}
+
 async function api(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'noc-desk',
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch(apiUrl(path), {
+      method,
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'noc-desk',
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (error) {
+    setConnectionStatus(false);
+    throw error;
+  }
+  setConnectionStatus(true);
 
   let data = null;
   try { data = await res.json(); } catch (_) { /* no body */ }
@@ -231,10 +249,17 @@ async function api(method, path, body) {
 }
 
 async function apiMultipart(path, formData) {
-  const res = await fetch(path, {
-    method: 'POST', credentials: 'same-origin',
-    headers: { 'X-Requested-With': 'noc-desk' }, body: formData,
-  });
+  let res;
+  try {
+    res = await fetch(apiUrl(path), {
+      method: 'POST', credentials: 'include',
+      headers: { 'X-Requested-With': 'noc-desk' }, body: formData,
+    });
+  } catch (error) {
+    setConnectionStatus(false);
+    throw error;
+  }
+  setConnectionStatus(true);
   let data = null;
   try { data = await res.json(); } catch (_) { /* no body */ }
   if (res.status === 401) {
@@ -248,12 +273,135 @@ async function apiMultipart(path, formData) {
 /* ---------- Toast & modals (kept from the original UI) ---------- */
 
 let toastTimer = null;
-function toast(message) {
+let androidUpdateTimer = null;
+let nativePushReady = false;
+let nativePushListenersReady = false;
+let nativePushToken = '';
+function toast(message, duration = 3600) {
   const el = $('#toast');
   el.textContent = message;
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), duration);
+}
+
+async function setupNativePush() {
+  const capacitor = window.Capacitor;
+  const push = capacitor?.Plugins?.PushNotifications;
+  if (!capacitor?.isNativePlatform?.() || !push || nativePushReady) return;
+  if (!nativePushListenersReady) {
+    await push.addListener('registration', async (registration) => {
+      nativePushToken = registration.value;
+      try { localStorage.setItem('noc-push-token', nativePushToken); } catch (_) { /* storage may be disabled */ }
+      try {
+        await api('POST', '/api/push/devices', { token: nativePushToken, platform: 'android' });
+      } catch (error) {
+        console.error(`[push] Device registration failed: ${error.status || 'network error'}`);
+      }
+    });
+    await push.addListener('registrationError', (error) => {
+      console.error(`[push] Native registration failed: ${error.code || 'unknown error'}`);
+    });
+    await push.addListener('pushNotificationReceived', (notification) => {
+      const text = [notification.title, notification.body].filter(Boolean).join(' — ');
+      if (text) toast(text, 8000);
+    });
+    await push.addListener('pushNotificationActionPerformed', (action) => {
+      window.__nocSkipBrandIntro?.(); // opened from a notification: go straight there
+      const ticketId = Number(action.notification?.data?.ticketId);
+      if (ticketId > 0) navigate('ticket', { id: ticketId });
+      else navigate('notifications');
+    });
+    nativePushListenersReady = true;
+  }
+
+  nativePushReady = true;
+  await push.createChannel?.({
+    id: 'noc-desk-alerts',
+    name: 'NOC Desk alerts',
+    description: 'Ticket assignments and activity',
+    importance: 5,
+    visibility: 1,
+  });
+  const permission = await push.checkPermissions();
+  const result = permission.receive === 'granted'
+    ? permission
+    : await push.requestPermissions();
+  if (result.receive === 'granted') await push.register();
+}
+
+async function removeNativePushDevice() {
+  let token = nativePushToken;
+  try { token = token || localStorage.getItem('noc-push-token') || ''; } catch (_) { /* storage may be disabled */ }
+  if (!token) return;
+  await api('DELETE', '/api/push/devices', { token });
+  nativePushToken = '';
+  try { localStorage.removeItem('noc-push-token'); } catch (_) { /* storage may be disabled */ }
+}
+
+async function checkAndroidUpdate() {
+  const capacitor = window.Capacitor;
+  const updater = capacitor?.Plugins?.NocAppUpdater;
+  if (!capacitor?.isNativePlatform?.() || !updater) return;
+  try {
+    const [installed, release] = await Promise.all([
+      updater.getAppVersion(),
+      api('GET', '/api/app/android/latest'),
+    ]);
+    if (!release.available || Number(release.versionCode) <= Number(installed.versionCode)) {
+      S.androidUpdate = null;
+      $('#androidUpdateBanner').classList.add('hidden');
+      return;
+    }
+    S.androidUpdate = release;
+    $('#androidUpdateVersion').textContent = `Version ${release.versionName} is available.`;
+    $('#androidUpdateBanner').classList.remove('hidden');
+  } catch (error) {
+    if (error.status !== 404) console.warn('[update] Could not check for Android updates');
+  }
+}
+
+async function installAndroidUpdate() {
+  if (!S.androidUpdate) return;
+  const updater = window.Capacitor?.Plugins?.NocAppUpdater;
+  if (!updater) return toast('The in-app updater is unavailable');
+  const button = $('#btnInstallAndroidUpdate');
+  button.disabled = true;
+  try {
+    const result = await updater.downloadAndInstall({
+      url: apiUrl('/api/app/android/download'),
+      sha256: S.androidUpdate.sha256,
+    });
+    if (result.needsPermission) {
+      toast('Allow NOC Desk to install apps, then tap Update again.', 8000);
+    }
+  } catch (error) {
+    toast(error.message || 'The update could not be installed', 8000);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function retryConnection(showMessage = true) {
+  const button = $('#connectionRetry');
+  button.disabled = true;
+  try {
+    const me = await api('GET', '/api/auth/me');
+    if (!S.user) await enterApp(me);
+    else await renderRouteFromLocation();
+    setConnectionStatus(true);
+    if (showMessage) toast('Connection restored');
+  } catch (error) {
+    if (error.status === 401) {
+      setConnectionStatus(true);
+      if (showMessage) toast('Connected. Sign in to continue.');
+    } else {
+      setConnectionStatus(false);
+      if (showMessage) toast('Still unable to connect. Try again when the server is reachable.');
+    }
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function applyOpenedNotifications(result, fallbackIds = []) {
@@ -358,7 +506,7 @@ function startReplyNotifications() {
     syncIncomingNotifications(data, true);
   }).catch(() => {});
 
-  const events = new EventSource('/api/notifications/stream', { withCredentials: true });
+  const events = new EventSource(apiUrl('/api/notifications/stream'), { withCredentials: true });
   S.notificationEventSource = events;
   events.addEventListener('notification', (event) => {
     try {
@@ -376,7 +524,19 @@ function startReplyNotifications() {
       }
     } catch (_) { /* ignore malformed event */ }
   });
+  events.addEventListener('call', (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      CallManager.handleEvent(payload.event, payload);
+    } catch (_) { /* ignore malformed event */ }
+  });
   events.onerror = () => { /* browser reconnects automatically */ };
+  if (window.__nocPendingCallAction) {
+    window.__nocSkipBrandIntro?.(); // opened from an incoming call: go straight to it
+    const pending = window.__nocPendingCallAction;
+    window.__nocPendingCallAction = null;
+    CallManager.handleExternalAction(pending.action, pending.callId);
+  }
 }
 
 function stopReplyNotifications() {
@@ -475,6 +635,7 @@ async function boot() {
       const me = await api('POST', '/api/auth/login', {
         email: $('#loginEmail').value.trim(),
         password: $('#loginPassword').value,
+        rememberMe: Boolean(window.Capacitor?.isNativePlatform?.()),
       });
       $('#loginPassword').value = '';
       await enterApp(me);
@@ -553,17 +714,48 @@ async function enterApp(me) {
   $('#btnNewTicket').classList.toggle('hidden', !S.permissions.canCreateTickets);
   $('#btnImport').classList.toggle('hidden', !S.permissions.isAdmin);
 
-  applyTheme(document.documentElement.dataset.theme || 'dark');
+  applyTheme(document.documentElement.dataset.theme || 'dark', false);
+  // Reopened after being swiped away from Recents: replay the opening
+  // transition (native onTaskRemoved flag), unless this launch came from
+  // a notification/call or the intro already played for this launch.
+  if (!window.__nocPendingCallAction) {
+    try {
+      const launchState = await window.Capacitor?.Plugins?.NocAppUpdater?.getLaunchState?.();
+      if (launchState?.taskRemoved) window.__nocPlayBrandIntro?.();
+    } catch (_) { /* not a native launch */ }
+  }
   await Promise.all([loadSettings(), loadUsersIfAllowed()]);
   if (!location.hash) history.replaceState({ view: 'dashboard' }, '', routeHash('dashboard'));
   await renderRouteFromLocation();
   startPolling();
+  initPullToRefresh();
   startReplyNotifications();
+  checkAndroidUpdate();
+  if (window.Capacitor?.isNativePlatform?.() && !androidUpdateTimer) {
+    androidUpdateTimer = setInterval(checkAndroidUpdate, 60 * MINUTE);
+  }
+  setupNativePush().catch((error) => {
+    console.error(`[push] Setup failed: ${error.status || 'native push unavailable'}`);
+    nativePushReady = false;
+  });
 }
 
 async function logout() {
+  try {
+    await removeNativePushDevice();
+  } catch (_) {
+    const push = window.Capacitor?.Plugins?.PushNotifications;
+    try { await push?.unregister?.(); } catch (_) { /* local token removal is best-effort while offline */ }
+    nativePushToken = '';
+    try { localStorage.removeItem('noc-push-token'); } catch (_) { /* storage may be disabled */ }
+  }
   try { await api('POST', '/api/auth/logout', {}); } catch (_) { /* ignore */ }
+  try { await window.Capacitor?.Plugins?.NocAppUpdater?.clearSessionCookies?.(); } catch (_) { /* logout remains local if native cookies cannot be cleared */ }
+  nativePushReady = false;
   S.me = null; S.user = null; S.permissions = {};
+  S.androidUpdate = null;
+  $('#androidUpdateBanner').classList.add('hidden');
+  if (androidUpdateTimer) { clearInterval(androidUpdateTimer); androidUpdateTimer = null; }
   $('#loginEmail').value = '';
   showAuth();
   showLogin();
@@ -584,10 +776,13 @@ function renderThemePicker() {
   });
 }
 
-function applyTheme(theme) {
+function applyTheme(theme, persist = true) {
   const next = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = next;
-  try { localStorage.setItem('noc-desk-theme', next); } catch (_) { /* storage may be disabled */ }
+  if (persist) {
+    document.documentElement.dataset.themePreference = 'user';
+    try { localStorage.setItem('noc-desk-theme', next); } catch (_) { /* storage may be disabled */ }
+  }
   const icon = $('#themeIcon');
   const toggle = $('#btnTheme');
   if (icon) icon.textContent = next === 'light' ? '☀' : '☾';
@@ -601,7 +796,7 @@ function applyTheme(theme) {
 
 function renderTopbar() {
   const u = S.user;
-  applyTheme(document.documentElement.dataset.theme || 'dark');
+  applyTheme(document.documentElement.dataset.theme || 'dark', false);
   $('#userChip').innerHTML = `
     <span class="user-avatar" aria-hidden="true">${esc(initials(u.name))}</span>
     <span><strong>${esc(u.name)}</strong> · ${esc(ROLE_LABELS[u.role] || u.role)}</span>`;
@@ -804,6 +999,608 @@ function startPolling() {
     } catch (_) { /* keep polling quiet */ }
   }, 3000);
 }
+
+/* ---------- Pull / scroll-up to refresh ---------- */
+/* Touch: pull down while at the top of the page. Mouse wheel: scroll up
+   while already at the very top. Runs in the browser, the Android WebView
+   shell and the Capacitor APK (android-web is generated from these files). */
+
+let pullRefreshIndicator = null;
+let pullRefreshBusy = false;
+let pullRefreshLastAt = 0;
+
+function pullRefreshAvailable() {
+  if (!S.user || pullRefreshBusy) return false;
+  if (Date.now() - pullRefreshLastAt < 3000) return false;
+  const appView = $('#appView');
+  if (!appView || appView.classList.contains('hidden')) return false;
+  if (document.querySelector('.modal-backdrop:not(.hidden)')) return false;
+  return true;
+}
+
+function pullRefreshIndicatorEl() {
+  if (!pullRefreshIndicator) {
+    pullRefreshIndicator = document.createElement('div');
+    pullRefreshIndicator.className = 'pull-refresh-indicator';
+    pullRefreshIndicator.innerHTML = '<span class="pull-refresh-arrow"></span><span class="pull-refresh-label">Pull to refresh</span>';
+    document.body.appendChild(pullRefreshIndicator);
+  }
+  return pullRefreshIndicator;
+}
+
+function setPullRefreshIndicator(distance, armed) {
+  const el = pullRefreshIndicatorEl();
+  const shown = Math.min(Math.max(distance, 0), 80);
+  el.style.transform = `translate(-50%, ${shown - 56}px)`;
+  el.classList.toggle('visible', shown > 8);
+  el.classList.toggle('armed', Boolean(armed));
+  el.querySelector('.pull-refresh-label').textContent = armed ? 'Release to refresh' : 'Pull to refresh';
+}
+
+function hidePullRefreshIndicator() {
+  if (pullRefreshIndicator) pullRefreshIndicator.classList.remove('visible', 'armed', 'spinning');
+}
+
+async function refreshCurrentView() {
+  if (!pullRefreshAvailable()) return false;
+  pullRefreshBusy = true;
+  pullRefreshLastAt = Date.now();
+  const el = pullRefreshIndicatorEl();
+  el.classList.add('visible', 'spinning');
+  el.style.transform = 'translate(-50%, 12px)';
+  el.querySelector('.pull-refresh-label').textContent = 'Refreshing…';
+  // Reload the current page in place (same page, with the reveal transition).
+  try { sessionStorage.setItem('noc-desk-page-reveal-once', '1'); } catch (_) {}
+  window.location.reload();
+  return true;
+}
+
+function initPullToRefresh() {
+  if (window.__pullToRefreshInit) return;
+  window.__pullToRefreshInit = true;
+  const THRESHOLD = 72; // px of pull needed to arm a refresh
+  let startY = null;
+  let pulling = false;
+
+  document.addEventListener('touchstart', (event) => {
+    pulling = false;
+    startY = null;
+    if (!pullRefreshAvailable()) return;
+    if (window.scrollY > 0) return;
+    const touch = event.touches && event.touches[0];
+    if (!touch) return;
+    startY = touch.clientY;
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (event) => {
+    if (startY === null || pullRefreshBusy) return;
+    const touch = event.touches && event.touches[0];
+    if (!touch) return;
+    const distance = touch.clientY - startY;
+    if (distance <= 0 || window.scrollY > 0) { setPullRefreshIndicator(0, false); return; }
+    pulling = true;
+    setPullRefreshIndicator(distance * 0.6, distance >= THRESHOLD);
+  }, { passive: true });
+
+  document.addEventListener('touchend', () => {
+    const wasPulling = pulling;
+    const armed = pullRefreshIndicator && pullRefreshIndicator.classList.contains('armed');
+    pulling = false;
+    startY = null;
+    if (!wasPulling) return;
+    if (armed) refreshCurrentView();
+    else hidePullRefreshIndicator();
+  }, { passive: true });
+  document.addEventListener('touchcancel', () => {
+    pulling = false;
+    startY = null;
+    hidePullRefreshIndicator();
+  }, { passive: true });
+
+  // Desktop: repeated scroll-up at the very top (mouse wheel) refreshes.
+  let wheelAccum = 0;
+  let wheelWindowAt = 0;
+  document.addEventListener('wheel', (event) => {
+    if (!pullRefreshAvailable()) { wheelAccum = 0; return; }
+    if (window.scrollY > 0 || event.deltaY >= 0) { wheelAccum = 0; return; }
+    const now = Date.now();
+    if (now - wheelWindowAt > 1000) { wheelAccum = 0; wheelWindowAt = now; }
+    wheelAccum += -event.deltaY;
+    setPullRefreshIndicator(Math.min(wheelAccum / 4, 80), wheelAccum >= 350);
+    if (wheelAccum >= 350) {
+      wheelAccum = 0;
+      refreshCurrentView();
+    }
+  }, { passive: true });
+}
+
+/* ---------- Voice calls (WebRTC audio, signalling over SSE) ---------- */
+/* One-to-one calls between users who can see the same ticket conversation.
+   Media is peer-to-peer WebRTC (STUN/TURN from /api/calls/ice-servers);
+   the server only relays SDP/ICE signalling and logs call metadata.
+   Audio is never recorded. */
+
+const CallManager = {
+  current: null, // { callId, role, otherId, otherName, ticketId, ticketNumber, pc, localStream, startedAt, answeredAt, timerId, pendingSignals, pendingCandidates, remoteSet, muted, cleaned }
+  ringAudioCtx: null,
+  ringInterval: null,
+
+  ensureUi() {
+    if ($('#callOverlay')) return $('#callOverlay');
+    const wrap = document.createElement('div');
+    wrap.id = 'callOverlay';
+    wrap.className = 'call-overlay hidden';
+    wrap.innerHTML = `
+      <audio id="callRemoteAudio" autoplay playsinline></audio>
+      <div class="call-card">
+        <div class="user-avatar call-avatar" id="callAvatar">?</div>
+        <div class="call-name" id="callName">Call</div>
+        <div class="call-sub" id="callSub"></div>
+        <div class="call-status" id="callStatus">Calling…</div>
+        <div class="call-timer hidden" id="callTimer">00:00</div>
+        <div class="call-actions" id="callActions">
+          <button type="button" class="btn call-btn danger hidden" id="callDeclineBtn">Decline</button>
+          <button type="button" class="btn call-btn primary hidden" id="callAcceptBtn">Accept</button>
+          <button type="button" class="btn call-btn ghost hidden" id="callMuteBtn">Mute</button>
+          <button type="button" class="btn call-btn ghost hidden" id="callSpeakerBtn">Speaker</button>
+          <button type="button" class="btn call-btn danger hidden" id="callEndBtn">End call</button>
+        </div>
+        <div class="call-note" id="callNote">Microphone is only requested when you start or accept a call.</div>
+      </div>`;
+    document.body.appendChild(wrap);
+    $('#callAcceptBtn').addEventListener('click', () => CallManager.acceptIncoming());
+    $('#callDeclineBtn').addEventListener('click', () => CallManager.declineIncoming());
+    $('#callEndBtn').addEventListener('click', () => CallManager.endCall('local'));
+    $('#callMuteBtn').addEventListener('click', () => CallManager.toggleMute());
+    $('#callSpeakerBtn').addEventListener('click', () => CallManager.cycleSpeaker());
+    return wrap;
+  },
+
+  setStatus(text, subText) {
+    const el = $('#callStatus');
+    if (el) el.textContent = text;
+    if (subText !== undefined) { const s = $('#callSub'); if (s) s.textContent = subText; }
+  },
+
+  showButtons({ accept = false, decline = false, mute = false, speaker = false, end = false } = {}) {
+    const toggle = (sel, on) => { const el = $(sel); if (el) el.classList.toggle('hidden', !on); };
+    toggle('#callAcceptBtn', accept);
+    toggle('#callDeclineBtn', decline);
+    toggle('#callMuteBtn', mute);
+    toggle('#callSpeakerBtn', speaker);
+    toggle('#callEndBtn', end);
+  },
+
+  showOverlay() { this.ensureUi().classList.remove('hidden'); },
+  hideOverlay() { const el = $('#callOverlay'); if (el) el.classList.add('hidden'); },
+
+  startRingTone() {
+    try {
+      if (navigator.vibrate) navigator.vibrate([400, 200, 400, 1000]);
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      this.stopRingTone();
+      this.ringAudioCtx = new Ctx();
+      const beep = () => {
+        if (!this.ringAudioCtx) return;
+        const t = this.ringAudioCtx.currentTime;
+        [0, 0.35].forEach((offset) => {
+          const osc = this.ringAudioCtx.createOscillator();
+          const gain = this.ringAudioCtx.createGain();
+          osc.frequency.value = 440;
+          gain.gain.setValueAtTime(0.0001, t + offset);
+          gain.gain.exponentialRampToValueAtTime(0.08, t + offset + 0.03);
+          gain.gain.exponentialRampToValueAtTime(0.0001, t + offset + 0.28);
+          osc.connect(gain).connect(this.ringAudioCtx.destination);
+          osc.start(t + offset);
+          osc.stop(t + offset + 0.3);
+        });
+      };
+      beep();
+      this.ringInterval = setInterval(beep, 2000);
+    } catch (_) { /* ringtone is best-effort */ }
+  },
+
+  stopRingTone() {
+    if (this.ringInterval) clearInterval(this.ringInterval);
+    this.ringInterval = null;
+    if (this.ringAudioCtx) {
+      this.ringAudioCtx.close().catch(() => {});
+      this.ringAudioCtx = null;
+    }
+    if (navigator.vibrate) navigator.vibrate(0);
+  },
+
+  async getIceServers() {
+    try {
+      const data = await api('GET', '/api/calls/ice-servers');
+      return (data && data.iceServers) || [];
+    } catch (_) {
+      return [{ urls: 'stun:stun.cloudflare.com:3478' }];
+    }
+  },
+
+  async getLocalAudio() {
+    return navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+  },
+
+  setupPeerConnection(call) {
+    const audioEl = $('#callRemoteAudio');
+    call.pc = new RTCPeerConnection({ iceServers: call.iceServers, bundlePolicy: 'max-bundle' });
+    if (call.localStream) {
+      call.localStream.getTracks().forEach((track) => call.pc.addTrack(track, call.localStream));
+    }
+    call.pc.ontrack = (event) => {
+      if (audioEl && event.streams && event.streams[0]) audioEl.srcObject = event.streams[0];
+      this.applySpeaker(call);
+    };
+    call.pc.onicecandidate = (event) => {
+      if (event.candidate && call.callId) {
+        this.signal(call.callId, 'candidate', event.candidate.toJSON());
+      }
+    };
+    call.pc.oniceconnectionstatechange = () => {
+      if (!this.current || this.current !== call) return;
+      const state = call.pc.iceConnectionState;
+      if (state === 'connected' || state === 'completed') {
+        this.setStatus(this.formatDuration(call));
+        $('#callTimer')?.classList.remove('hidden');
+        if (!call.answeredAt) call.answeredAt = Date.now();
+        this.startTimer(call);
+      } else if (state === 'disconnected') {
+        this.setStatus('Reconnecting…');
+      } else if (state === 'failed' && call.callId) {
+        this.setStatus('Reconnecting…');
+        this.restartIce(call).catch(() => {});
+      }
+    };
+    return call.pc;
+  },
+
+  async restartIce(call) {
+    if (!call.pc || call.cleaned) return;
+    const offer = await call.pc.createOffer({ iceRestart: true });
+    await call.pc.setLocalDescription(offer);
+    await this.signal(call.callId, 'offer', call.pc.localDescription);
+  },
+
+  formatDuration(call) {
+    const secs = call.answeredAt ? Math.floor((Date.now() - call.answeredAt) / 1000) : 0;
+    const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+    const ss = String(secs % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  },
+
+  startTimer(call) {
+    if (call.timerId) return;
+    call.timerId = setInterval(() => {
+      if (this.current !== call) return;
+      const el = $('#callTimer');
+      if (el) el.textContent = this.formatDuration(call);
+      const status = $('#callStatus');
+      if (status && !status.textContent.startsWith('Reconnecting')) status.textContent = this.formatDuration(call);
+    }, 500);
+  },
+
+  signal(callId, kind, payload) {
+    return api('POST', `/api/calls/${encodeURIComponent(callId)}/signal`, { kind, payload }).catch(() => {});
+  },
+
+  cleanup(call, { notifyServer = false } = {}) {
+    if (!call || call.cleaned) return;
+    call.cleaned = true;
+    this.stopRingTone();
+    if (call.timerId) clearInterval(call.timerId);
+    if (call.ringUiTimer) clearTimeout(call.ringUiTimer);
+    if (call.localStream) call.localStream.getTracks().forEach((t) => t.stop());
+    if (call.pc) { try { call.pc.onicecandidate = null; call.pc.ontrack = null; call.pc.close(); } catch (_) {} }
+    const audioEl = $('#callRemoteAudio');
+    if (audioEl) { audioEl.srcObject = null; }
+    if (this.current === call) this.current = null;
+    this.hideOverlay();
+    if (notifyServer && call.callId) {
+      api('POST', `/api/calls/${encodeURIComponent(call.callId)}/end`, {}).catch(() => {});
+    }
+  },
+
+  setOther(call, name, ticketNumber) {
+    const avatar = $('#callAvatar');
+    if (avatar) avatar.textContent = initials(name || '?');
+    const nameEl = $('#callName');
+    if (nameEl) nameEl.textContent = name || 'Call';
+    const sub = $('#callSub');
+    if (sub) sub.textContent = ticketNumber ? `Re: ${ticketNumber}` : '';
+  },
+
+  async startOutgoing({ userId, name, ticketId, ticketNumber }) {
+    if (this.current) { toast('You are already in a call'); return; }
+    if (!window.RTCPeerConnection || !navigator.mediaDevices?.getUserMedia) {
+      toast('Voice calls are not supported in this browser');
+      return;
+    }
+    let localStream;
+    try {
+      localStream = await this.getLocalAudio();
+    } catch (_) {
+      toast('Microphone permission is needed to start a voice call');
+      return;
+    }
+    const call = {
+      callId: null, role: 'caller', otherId: userId, otherName: name,
+      ticketId, ticketNumber, localStream, pc: null,
+      answeredAt: null, timerId: null, pendingSignals: [], pendingCandidates: [], remoteSet: false,
+      muted: false, cleaned: false, speakerIndex: 0, audioOutputs: [],
+    };
+    this.current = call;
+    this.ensureUi();
+    this.setOther(call, name, ticketNumber);
+    this.setStatus('Calling…');
+    $('#callTimer')?.classList.add('hidden');
+    this.showButtons({ mute: true, speaker: true, end: true });
+    this.showOverlay();
+    if (navigator.vibrate) navigator.vibrate(200);
+    try {
+      call.iceServers = await this.getIceServers();
+      this.setupPeerConnection(call);
+      const created = await api('POST', '/api/calls', { calleeId: userId, ticketId });
+      if (created.status === 'busy') {
+        this.setStatus('Busy');
+        toast(`${name} is busy`);
+        setTimeout(() => this.cleanup(call), 1200);
+        return;
+      }
+      call.callId = created.callId;
+      const offer = await call.pc.createOffer();
+      await call.pc.setLocalDescription(offer);
+      await this.signal(call.callId, 'offer', call.pc.localDescription);
+      call.ringUiTimer = setTimeout(() => {
+        if (this.current === call && !call.answeredAt) {
+          this.setStatus('No answer');
+          toast('No answer');
+          setTimeout(() => this.cleanup(call, { notifyServer: true }), 1000);
+        }
+      }, 46000);
+    } catch (ex) {
+      toast(ex.message || 'Could not start the call');
+      this.cleanup(call);
+    }
+  },
+
+  handleIncoming(payload) {
+    if (this.current) return; // server reports busy to the caller
+    this.ensureUi();
+    const call = {
+      callId: payload.callId, role: 'callee', otherId: payload.callerId, otherName: payload.callerName,
+      ticketId: payload.ticketId, ticketNumber: payload.ticketNumber,
+      localStream: null, pc: null, answeredAt: null, timerId: null,
+      pendingSignals: [], pendingCandidates: [], remoteSet: false,
+      muted: false, cleaned: false, speakerIndex: 0, audioOutputs: [],
+    };
+    this.current = call;
+    this.setOther(call, payload.callerName, payload.ticketNumber);
+    this.setStatus('Incoming call…');
+    $('#callTimer')?.classList.add('hidden');
+    this.showButtons({ accept: true, decline: true });
+    this.showOverlay();
+    this.startRingTone();
+    call.ringUiTimer = setTimeout(() => {
+      if (this.current === call) {
+        this.setStatus('Missed call');
+        setTimeout(() => this.cleanup(call), 1000);
+      }
+    }, 46000);
+  },
+
+  async acceptIncoming() {
+    const call = this.current;
+    if (!call || call.role !== 'callee' || call.cleaned) return;
+    this.stopRingTone();
+    let localStream;
+    try {
+      localStream = await this.getLocalAudio();
+    } catch (_) {
+      toast('Microphone permission is needed to answer the call');
+      return;
+    }
+    call.localStream = localStream;
+    try {
+      await api('POST', `/api/calls/${encodeURIComponent(call.callId)}/accept`, {});
+    } catch (ex) {
+      toast(ex.message || 'Could not accept the call');
+      this.cleanup(call);
+      return;
+    }
+    this.setStatus('Connecting…');
+    this.showButtons({ mute: true, speaker: true, end: true });
+    try {
+      call.iceServers = await this.getIceServers();
+      this.setupPeerConnection(call);
+      if (navigator.vibrate) navigator.vibrate(150);
+      await this.flushPendingSignals(call);
+    } catch (ex) {
+      toast(ex.message || 'Could not connect the call');
+      this.cleanup(call, { notifyServer: true });
+    }
+  },
+
+  async declineIncoming() {
+    const call = this.current;
+    if (!call || call.role !== 'callee') return;
+    this.stopRingTone();
+    try { await api('POST', `/api/calls/${encodeURIComponent(call.callId)}/decline`, {}); } catch (_) {}
+    this.cleanup(call);
+    toast('Call declined');
+  },
+
+  endCall(reason) {
+    const call = this.current;
+    if (!call) return;
+    this.cleanup(call, { notifyServer: true });
+  },
+
+  async flushPendingSignals(call) {
+    const queued = call.pendingSignals.splice(0, call.pendingSignals.length);
+    for (const item of queued) {
+      await this.applySignal(call, item.kind, item.payload); // eslint-disable-line no-await-in-loop
+    }
+  },
+
+  async applySignal(call, kind, payload) {
+    if (!call.pc) { call.pendingSignals.push({ kind, payload }); return; }
+    try {
+      if (kind === 'offer') {
+        await call.pc.setRemoteDescription(payload);
+        call.remoteSet = true;
+        await this.flushCandidates(call);
+        if (call.role === 'callee') {
+          const answer = await call.pc.createAnswer();
+          await call.pc.setLocalDescription(answer);
+          await this.signal(call.callId, 'answer', call.pc.localDescription);
+        }
+      } else if (kind === 'answer') {
+        await call.pc.setRemoteDescription(payload);
+        call.remoteSet = true;
+        await this.flushCandidates(call);
+      } else if (kind === 'candidate') {
+        if (call.remoteSet) await call.pc.addIceCandidate(payload);
+        else call.pendingCandidates.push(payload);
+      }
+    } catch (_) { /* signalling races are tolerated; ICE restart recovers */ }
+  },
+
+  async flushCandidates(call) {
+    const queued = call.pendingCandidates.splice(0, call.pendingCandidates.length);
+    for (const candidate of queued) {
+      try { await call.pc.addIceCandidate(candidate); } catch (_) {} // eslint-disable-line no-await-in-loop
+    }
+  },
+
+  handleSignalEvent(payload) {
+    const call = this.current;
+    if (!call || payload.callId !== call.callId) return;
+    if (!call.pc || (payload.kind === 'offer' && call.role === 'callee' && !call.localStream)) {
+      call.pendingSignals.push({ kind: payload.kind, payload: payload.payload });
+      return;
+    }
+    this.applySignal(call, payload.kind, payload.payload);
+  },
+
+  handleEvent(event, payload) {
+    if (event === 'incoming_call') { this.handleIncoming(payload); return; }
+    if (event === 'signal') { this.handleSignalEvent(payload); return; }
+    const call = this.current;
+    if (!call || payload.callId !== call.callId) return;
+    if (event === 'accepted') {
+      this.setStatus('Connecting…');
+      return;
+    }
+    if (event === 'declined') {
+      this.setStatus('Declined');
+      toast(`${call.otherName} declined the call`);
+      setTimeout(() => this.cleanup(call), 1200);
+      return;
+    }
+    if (event === 'busy') {
+      this.setStatus('Busy');
+      toast(`${call.otherName} is busy`);
+      setTimeout(() => this.cleanup(call), 1200);
+      return;
+    }
+    if (event === 'ended') {
+      const wasRinging = !call.answeredAt;
+      if (payload.status === 'cancelled' || payload.status === 'missed') {
+        this.setStatus('Missed call');
+      } else if (wasRinging) {
+        this.setStatus('Call ended');
+      } else {
+        this.setStatus('Call ended');
+      }
+      setTimeout(() => this.cleanup(call), 1200);
+    }
+  },
+
+  toggleMute() {
+    const call = this.current;
+    if (!call || !call.localStream) return;
+    call.muted = !call.muted;
+    call.localStream.getTracks().forEach((track) => { track.enabled = !call.muted; });
+    const btn = $('#callMuteBtn');
+    if (btn) btn.textContent = call.muted ? 'Unmute' : 'Mute';
+    btn?.classList.toggle('off', call.muted);
+  },
+
+  async cycleSpeaker() {
+    const call = this.current;
+    if (!call) return;
+    const audioEl = $('#callRemoteAudio');
+    try {
+      const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput');
+      call.audioOutputs = devices;
+      if (!devices.length || !audioEl || typeof audioEl.setSinkId !== 'function') {
+        toast('Speaker selection is not available on this device');
+        return;
+      }
+      call.speakerIndex = (call.speakerIndex + 1) % (devices.length + 1);
+      const device = devices[call.speakerIndex - 1] || null;
+      await audioEl.setSinkId(device ? device.deviceId : '');
+      const btn = $('#callSpeakerBtn');
+      if (btn) btn.textContent = device ? `Speaker: ${(device.label || 'Device').slice(0, 18)}` : 'Speaker: Default';
+      toast(device ? `Audio: ${device.label || 'output device'}` : 'Audio: default speaker');
+    } catch (_) {
+      toast('Could not change the audio output');
+    }
+  },
+
+  async applySpeaker(call) {
+    const audioEl = $('#callRemoteAudio');
+    if (!audioEl || typeof audioEl.setSinkId !== 'function') return;
+    const device = call.audioOutputs && call.audioOutputs[call.speakerIndex - 1];
+    if (device && device.deviceId) {
+      try { await audioEl.setSinkId(device.deviceId); } catch (_) {}
+    }
+  },
+
+  // Called from native Android (incoming-call screen Accept/Decline buttons).
+  async handleExternalAction(action, callId) {
+    if (!action || !callId) return;
+    const call = this.current;
+    if (call && call.callId === callId && call.role === 'callee') {
+      if (action === 'accept') return this.acceptIncoming();
+      if (action === 'decline') return this.declineIncoming();
+      return undefined;
+    }
+    try {
+      const details = await api('GET', `/api/calls/${encodeURIComponent(callId)}`);
+      if (details.status !== 'ringing') return;
+      this.handleIncoming({
+        callId: details.id, callerId: details.callerId, callerName: details.callerName,
+        ticketId: details.ticketId, ticketNumber: details.ticketNumber,
+      });
+      if (action === 'accept') return this.acceptIncoming();
+      if (action === 'decline') return this.declineIncoming();
+    } catch (_) { /* call already ended */ }
+    return undefined;
+  },
+};
+
+function startOutgoingCall(userId, name) {
+  const ticket = S.ticket;
+  if (!ticket) return;
+  CallManager.startOutgoing({ userId, name, ticketId: ticket.id, ticketNumber: ticket.number });
+}
+
+window.CallManager = CallManager;
+
+window.__nocHandleNativeCallAction = (detail) => {
+  try {
+    window.__nocSkipBrandIntro?.();
+    const data = detail && detail.callId ? detail : window.__nocPendingCallAction;
+    if (data) CallManager.handleExternalAction(data.action, data.callId);
+  } catch (_) {}
+};
 
 /* ============================================================
    Data loaders
@@ -1147,6 +1944,47 @@ async function selectTicket(id) {
   await navigate('ticket', { id });
 }
 
+function replyDraftKey(ticketId) {
+  return S.user ? `noc-reply-draft:${S.user.id}:${ticketId}` : '';
+}
+
+function readReplyDraft(ticketId) {
+  const key = replyDraftKey(ticketId);
+  if (!key) return '';
+  try { return localStorage.getItem(key) || ''; } catch (_) { return ''; }
+}
+
+function writeReplyDraft(ticketId, text) {
+  const key = replyDraftKey(ticketId);
+  if (!key) return;
+  try {
+    const requestKey = `${key}:request`;
+    const previous = localStorage.getItem(key) || '';
+    if (previous !== text) localStorage.removeItem(requestKey);
+    if (text) localStorage.setItem(key, text);
+    else {
+      localStorage.removeItem(key);
+      localStorage.removeItem(requestKey);
+    }
+  } catch (_) { /* draft persistence is best-effort when storage is disabled */ }
+}
+
+function replyDraftRequestId(ticketId) {
+  const draftKey = replyDraftKey(ticketId);
+  if (!draftKey) return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  const key = `${draftKey}:request`;
+  try {
+    let requestId = localStorage.getItem(key);
+    if (!requestId) {
+      requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+      localStorage.setItem(key, requestId);
+    }
+    return requestId;
+  } catch (_) {
+    return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  }
+}
+
 function stopTicketPoll() {
   if (ticketPollTimer) { clearInterval(ticketPollTimer); ticketPollTimer = null; }
 }
@@ -1175,7 +2013,10 @@ const roleLabel = (role) => ROLE_LABELS[role] || (role === 'system' ? 'System' :
 function renderTicketView() {
   const t = S.ticket;
   if (!t) return;
-  const composerValue = $('#replyText') ? $('#replyText').value : '';
+  const composer = $('#replyText');
+  const composerValue = composer?.dataset.ticketId === String(t.id)
+    ? composer.value
+    : readReplyDraft(t.id);
 
   $('#tvTitle').textContent = t.title;
   $('#tvMeta').innerHTML = `Ticket <span class="tid">${esc(t.number)}</span> · created ${esc(timeAgo(t.createdAt))} · updated ${esc(timeAgo(t.updatedAt))}`;
@@ -1192,7 +2033,8 @@ function renderTicketView() {
   $('#composer').classList.toggle('hidden', !canReply);
   $('#composerBlocked').classList.toggle('hidden', canReply);
   if (canReply) {
-    $('#replyText').value = composerValue;
+    composer.value = composerValue;
+    composer.dataset.ticketId = String(t.id);
     $('#composerHint').textContent = `Replying as ${S.user.name} · ${roleLabel(S.user.role)}`;
     renderPendingFiles();
   }
@@ -1258,7 +2100,7 @@ function renderAttachment(f) {
   const id = esc(f.id);
   if (isImage) {
     return `<button class="msg-attachment image" type="button" data-view-attachment="${id}" aria-label="Open image ${esc(f.filename)}">
-      <img src="/api/attachments/${encodeURIComponent(f.id)}" alt="${esc(f.filename)}" loading="lazy" />
+      <img src="${esc(apiUrl(`/api/attachments/${encodeURIComponent(f.id)}`))}" alt="${esc(f.filename)}" loading="lazy" />
       <span class="ma-name">${esc(f.filename)}</span></button>`;
   }
   const icon = /^image\//.test(f.mime || '') ? '▣' : /pdf/.test(f.mime || '') ? '◫' : '▤';
@@ -1283,7 +2125,7 @@ function openAttachmentViewer(attachmentId) {
   if (!file) return toast('This attachment is no longer available');
 
   S.viewingAttachment = file;
-  const url = `/api/attachments/${encodeURIComponent(file.id)}`;
+  const url = apiUrl(`/api/attachments/${encodeURIComponent(file.id)}`);
   const isImage = /^image\/(png|jpeg|gif|webp)$/.test(file.mime || '');
   const isPdf = file.mime === 'application/pdf';
   $('#attachmentViewerTitle').textContent = file.filename;
@@ -1449,6 +2291,7 @@ function capturePhoto() {
 function renderTicketSide(t) {
   const canModify = S.permissions.canModifyTickets;
   const canAssign = S.permissions.isAdmin || S.permissions.isOperator;
+  const canAssignTechnicians = canAssign || S.user?.role === 'technician';
   const isCreator = Boolean(t.createdBy && S.user && t.createdBy === S.user.id);
   const assignees = t.assignees || [];
   const hasOutboundRecipients = Boolean(
@@ -1480,11 +2323,29 @@ function renderTicketSide(t) {
     .slice(-6)
     .reverse();
 
+  const callParticipants = [];
+  const seenCallParticipants = new Set();
+  const addCallParticipant = (id, name) => {
+    if (id && name && S.user && id !== S.user.id && !seenCallParticipants.has(id)) {
+      seenCallParticipants.add(id);
+      callParticipants.push({ id, name });
+    }
+  };
+  addCallParticipant(t.createdBy, t.createdByName);
+  assignees.forEach((a) => addCallParticipant(a.id, a.name));
+  (t.taggedUsers || []).forEach((u) => addCallParticipant(u.id, u.name));
+
   $('#tvSide').innerHTML = `
     <div class="side-group">
       <h3>Owner / creator</h3>
       <div class="side-value">${esc(t.createdByName || '–')}</div>
     </div>
+
+    ${callParticipants.length ? `<div class="side-group">
+      <h3>Voice call</h3>
+      <select id="callParticipantSelect" aria-label="Who to call">${callParticipants.map((p) => `<option value="${esc(p.id)}" data-name="${esc(p.name)}">${esc(p.name)}</option>`).join('')}</select>
+      <button type="button" class="btn small primary" data-action="start-call" style="margin-top:8px">📞 Call</button>
+    </div>` : ''}
 
     <div class="side-group">
       <h3>State</h3>
@@ -1514,42 +2375,13 @@ function renderTicketSide(t) {
     <div class="side-group">
       <h3>Assigned technicians</h3>
       <div class="assignee-chips">
-        ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssign ? `<button type="button" class="assignee-tick" data-remove-assignee="${esc(a.id)}" title="Remove ${esc(a.name)}" aria-label="Remove ${esc(a.name)}">✓</button>` : ''}</span>`).join('')}
+        ${assignees.map((a) => `<span class="assignee-chip">${esc(a.name)} ${canAssignTechnicians ? `<button type="button" class="assignee-tick" data-remove-assignee="${esc(a.id)}" title="Remove ${esc(a.name)}" aria-label="Remove ${esc(a.name)}">✓</button>` : ''}</span>`).join('')}
         ${assignees.length ? '' : '<span class="small-note">No technician assigned.</span>'}
       </div>
-      ${canAssign ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>` : ''}
+      ${canAssignTechnicians ? `<select id="addAssigneeSelect" data-field="add-assignee" aria-label="Add technician"><option value="">Add technician…</option></select>` : ''}
     </div>
 
     <div class="side-group">
-      <h3>Tags</h3>
-      <div class="check-grid">
-        ${t.dataCentreCode ? `<span class="chip">${esc(t.dataCentreCode)}</span>` : ''}
-        <span class="chip">${esc(t.category)}</span>
-        <span class="chip">${esc(t.team)}</span>
-      </div>
-      <div class="assignee-chips">
-        ${(t.taggedUsers || []).map((u) => `
-          <span class="assignee-chip">${esc(u.name)}
-            <span class="small-note">${esc(roleLabel(u.role))}</span>
-            ${mayTag(t) ? `<button type="button" class="tag-x" data-remove-tag="${esc(u.id)}" aria-label="Remove tag ${esc(u.name)}">×</button>` : ''}
-          </span>`).join('')}
-        ${(t.taggedUsers || []).length ? '' : '<span class="small-note">Nobody tagged yet.</span>'}
-      </div>
-      ${mayTag(t) ? `<select id="addTagSelect" data-field="add-tag" aria-label="Tag a user"><option value="">Tag a user…</option></select>` : ''}
-    </div>
-
-    <div class="side-group">
-      <h3>Related</h3>
-      ${t.aivaAlarmId ? `<div class="aiva-ref">${esc(t.aivaAlarmId)}</div>` : '<span class="small-note">No linked AIVA alarm.</span>'}
-    </div>
-
-    <div class="side-group">
-      <h3>Notifications</h3>
-      <button class="btn small ${t.subscribed ? 'ghost' : 'primary'}" data-action="toggle-subscribe" type="button">
-        ${t.subscribed ? 'Unsubscribe' : 'Subscribe'}
-      </button>
-      <span class="small-note">${t.subscriberCount || 0} subscriber(s)</span>
-
       <h4 class="live-activity-title">Live activity</h4>
       <ul class="live-activity">
         ${recent.map((a) => `
@@ -1562,7 +2394,7 @@ function renderTicketSide(t) {
     </div>
   `;
 
-  if (canAssign && $('#addAssigneeSelect')) {
+  if (canAssignTechnicians && $('#addAssigneeSelect')) {
     api('GET', `/api/users/technicians?dataCentreId=${encodeURIComponent(t.dataCentreId)}`)
       .then((techs) => {
         const sel = $('#addAssigneeSelect');
@@ -1570,7 +2402,7 @@ function renderTicketSide(t) {
         const assigned = new Set(assignees.map((a) => a.id));
         sel.innerHTML = '<option value="">Add technician…</option>' +
           techs.filter((tech) => !assigned.has(tech.id))
-            .map((tech) => `<option value="${esc(tech.id)}">${esc(tech.name)} · ${esc(availLabel(tech.availability))} · ${tech.activeTickets} active</option>`).join('');
+            .map((tech) => `<option value="${esc(tech.id)}">${esc(tech.name)} · ${tech.availability === 'ONSITE' ? 'ONSITE · available' : 'OFFSITE · will be notified'} · ${tech.activeTickets} active</option>`).join('');
       }).catch(() => { /* no access - nothing to list */ });
   }
 
@@ -1602,7 +2434,7 @@ async function sendReply() {
       S.ticket = await api('POST', `/api/tickets/${S.ticket.id}/notes`, {
         text,
         replyToActivityId,
-        idempotencyKey: (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`).slice(0, 128),
+        idempotencyKey: replyDraftRequestId(S.ticket.id).slice(0, 128),
       });
     }
     for (const file of files) {
@@ -1613,12 +2445,16 @@ async function sendReply() {
         form.append('directReply', 'true');
       }
       form.append('idempotencyKey', (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`).slice(0, 128));
-      const res = await fetch(`/api/tickets/${S.ticket.id}/attachments`, {
+      const res = await fetch(apiUrl(`/api/tickets/${S.ticket.id}/attachments`), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers: { 'X-Requested-With': 'noc-desk' },
         body: form,
+      }).catch((error) => {
+        setConnectionStatus(false);
+        throw error;
       });
+      setConnectionStatus(true);
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error((data && data.error) || `Upload failed (${res.status})`);
       S.ticket = data;
@@ -1628,22 +2464,9 @@ async function sendReply() {
     S.replyTargetName = '';
     $('#replyTargetBar')?.classList.add('hidden');
     $('#replyText').value = '';
+    writeReplyDraft(S.ticket.id, '');
     renderTicketView();
     toast(files.length ? 'Reply sent with attachment(s)' : 'Reply sent');
-  } catch (ex) {
-    toast(ex.message);
-  }
-}
-
-async function toggleSubscribe() {
-  const t = S.ticket;
-  if (!t) return;
-  try {
-    if (t.subscribed) await api('DELETE', `/api/tickets/${t.id}/subscribe`);
-    else await api('POST', `/api/tickets/${t.id}/subscribe`, {});
-    S.ticket = await api('GET', `/api/tickets/${t.id}`);
-    renderTicketView();
-    toast(S.ticket.subscribed ? 'Subscribed - you will get updates on this ticket' : 'Unsubscribed');
   } catch (ex) {
     toast(ex.message);
   }
@@ -1689,7 +2512,7 @@ EVERY AGENT - WORKFLOW
 2. Select the data centre. Only authorized sites appear. Use "Open ... in AIVA" to verify the alarm in AIVA.
 3. Press Refresh alarms for the latest AIVA data (auto-sync also refreshes in the background).
 4. Work critical first. Order is Urgent (P1), then Critical (P2), Warning (P3), Event (P4). Start with the critical/urgent count.
-5. Tick the alarm(s), press "Create tickets from selection", then assign at least one ONSITE technician of that same data centre. OFFSITE technicians are disabled.
+5. Tick the alarm(s), press "Create tickets from selection", then assign technicians from that same data centre. ONSITE technicians are listed first; OFFSITE technicians can also be assigned and receive the ticket when they reconnect. Switching to ONSITE republishes any unopened assignment reminder.
 6. Confirm and report: data centre, alarm device + description, priority/severity, ticket number(s) created, technician assigned.
 7. Follow the ticket under Tickets until closed. If an alarm already shows a ticket number, open that ticket instead of creating a duplicate.
 
@@ -1859,11 +2682,11 @@ async function openAssignModal() {
         const offline = !isOnsite(tech.availability);
         return `
           <label class="assign-tech ${offline ? 'offline' : ''}">
-            <input type="checkbox" class="assign-tech-check" value="${esc(tech.id)}" ${offline ? 'disabled' : ''} />
+            <input type="checkbox" class="assign-tech-check" value="${esc(tech.id)}" />
             <span class="user-avatar" aria-hidden="true">${esc(initials(tech.name))}</span>
             <span class="at-main">
               <span class="at-name">${esc(tech.name)}</span>
-              <span class="at-meta">${esc(tech.email)} · <span class="status-dot ${availClass(tech.availability)}">${esc(availLabel(tech.availability))}</span></span>
+              <span class="at-meta">${esc(tech.email)} · <span class="status-dot ${availClass(tech.availability)}">${esc(availLabel(tech.availability))}</span>${offline ? ' · assignment will appear when they reconnect' : ''}</span>
             </span>
             <span class="at-load">${tech.activeTickets} active ticket(s)</span>
           </label>`;
@@ -2738,6 +3561,10 @@ function initEvents() {
       navigate(action.view, action);
     } catch (_) { toast('That dashboard shortcut could not be opened'); }
   };
+  $('#connectionRetry').addEventListener('click', () => retryConnection());
+  $('#btnInstallAndroidUpdate').addEventListener('click', installAndroidUpdate);
+  window.addEventListener('offline', () => setConnectionStatus(false));
+  window.addEventListener('online', () => retryConnection(false));
   $('#dashContent').addEventListener('click', (e) => runDashboardAction(e.target.closest('[data-dashboard-action]')));
   $('#dashContent').addEventListener('keydown', (e) => {
     const card = e.target.closest('[data-dashboard-action]');
@@ -2918,6 +3745,10 @@ function initEvents() {
   $('#btnDeleteViewedAttachment').addEventListener('click', deleteViewedAttachment);
   $('#btnBackToQueue').addEventListener('click', () => { stopTicketPoll(); navigate('tickets'); });
   $('#btnSendReply').addEventListener('click', sendReply);
+  $('#replyText').addEventListener('input', (e) => {
+    const ticketId = Number(e.target.dataset.ticketId);
+    if (ticketId > 0) writeReplyDraft(ticketId, e.target.value);
+  });
   $('#btnAttach').addEventListener('click', (e) => {
     e.stopPropagation();
     $('#attachMenu').classList.toggle('hidden');
@@ -2969,8 +3800,18 @@ function initEvents() {
   });
 
   $('#view-ticket').addEventListener('click', async (e) => {
-    const btn = e.target.closest('[data-action], [data-remove-assignee], [data-remove-tag]');
+    const btn = e.target.closest('[data-action], [data-remove-assignee], [data-remove-tag], [data-call-user]');
     if (!btn || !S.ticket) return;
+    if (btn.dataset.callUser) {
+      startOutgoingCall(btn.dataset.callUser, btn.dataset.callName || 'User');
+      return;
+    }
+    if (btn.dataset.action === 'start-call') {
+      const sel = $('#callParticipantSelect');
+      const opt = sel && sel.options[sel.selectedIndex];
+      if (sel && sel.value) startOutgoingCall(sel.value, opt ? opt.dataset.name || '' : '');
+      return;
+    }
     if (btn.dataset.removeAssignee) {
       const ids = (S.ticket.assignees || []).map((a) => a.id).filter((id) => id !== btn.dataset.removeAssignee);
       return patchTicket({ assigneeIds: ids });
@@ -3004,7 +3845,6 @@ function initEvents() {
       }
     }
     else if (btn.dataset.action === 'save-resolution') patchTicket({ resolutionNotes: $('#resolutionNotes').value.trim() });
-    else if (btn.dataset.action === 'toggle-subscribe') toggleSubscribe();
     else if (btn.dataset.action === 'save-reminder') {
       const value = $('#pendingUntilInput') ? $('#pendingUntilInput').value : '';
       patchTicket({ pendingUntil: value ? new Date(value).toISOString() : null });

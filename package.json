@@ -1,0 +1,21 @@
+{
+  "name": "noc-desk-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "mobile:prepare": "node scripts/prepare-android-web.js",
+    "mobile:sync": "npm run mobile:prepare && cap sync android",
+    "mobile:open": "cap open android",
+    "mobile:release": "node scripts/build-android-release.js"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/push-notifications": "^9.0.3",
+    "dotenv": "^16.6.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.1"
+  }
+}
