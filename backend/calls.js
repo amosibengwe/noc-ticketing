@@ -20,7 +20,7 @@ async function fetchTurnCredentials(env, fetchFn) {
   const keyId = env.CLOUDFLARE_TURN_KEY_ID;
   if (!token || !keyId) return null;
   const doFetch = fetchFn || fetch;
-  const res = await doFetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials`, {
+  const res = await doFetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -30,9 +30,13 @@ async function fetchTurnCredentials(env, fetchFn) {
   });
   if (!res.ok) throw new Error(`Cloudflare TURN credential request failed with HTTP ${res.status}`);
   const body = await res.json();
+  // Current endpoint: iceServers is an array (STUN + TURN entries).
+  // Older endpoint returned a single object; accept both shapes.
   const ice = body && body.iceServers;
-  if (!ice || !ice.urls) throw new Error('Cloudflare TURN response did not include ICE servers');
-  return ice;
+  const servers = Array.isArray(ice) ? ice : ice ? [ice] : [];
+  const usable = servers.filter((s) => s && s.urls);
+  if (!usable.length) throw new Error('Cloudflare TURN response did not include ICE servers');
+  return usable;
 }
 
 async function getIceServers(env = process.env, fetchFn) {
@@ -42,7 +46,7 @@ async function getIceServers(env = process.env, fetchFn) {
     turnConfigured = true;
     try {
       if (cachedTurn && cachedTurn.expiresAt > Date.now()) {
-        servers.push(cachedTurn.iceServers);
+        servers.push(...cachedTurn.iceServers);
       } else {
         if (!inflight) {
           inflight = fetchTurnCredentials(env, fetchFn)
@@ -52,7 +56,7 @@ async function getIceServers(env = process.env, fetchFn) {
             })
             .finally(() => { inflight = null; });
         }
-        servers.push(await inflight);
+        servers.push(...(await inflight));
       }
     } catch (_) {
       // TURN is best-effort: STUN alone still connects peers on open networks.

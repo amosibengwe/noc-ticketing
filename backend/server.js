@@ -2398,21 +2398,105 @@ function callParty(session, user) {
   return session && (session.callerId === user.id || session.calleeId === user.id);
 }
 
+const STAFF_ROLES = ['super_admin', 'admin', 'noc_operator', 'technician', 'management'];
+
+function ticketParticipantIds(ticketId) {
+  return new Set([
+    ...ticketConversationParticipants(ticketId, null),
+    ...db.prepare('SELECT user_id FROM ticket_user_tags WHERE ticket_id = ?').all(ticketId).map((r) => r.user_id),
+  ]);
+}
+
+function sharesTicketWith(aId, bId) {
+  const ticketIds = db.prepare('SELECT id FROM tickets WHERE created_by = ? OR assignee_id = ?').all(aId, aId)
+    .map((r) => r.id);
+  const extra = db.prepare(
+    `SELECT DISTINCT ticket_id AS id FROM (
+       SELECT ticket_id FROM ticket_assignees WHERE user_id = ?
+       UNION SELECT ticket_id FROM ticket_user_tags WHERE user_id = ?
+       UNION SELECT ticket_id FROM ticket_subscriptions WHERE user_id = ?
+       UNION SELECT ticket_id FROM ticket_activity WHERE actor_id = ? AND type IN ('note', 'attachment')
+     )`
+  ).all(aId, aId, aId, aId).map((r) => r.id);
+  for (const ticketId of [...new Set([...ticketIds, ...extra])]) {
+    if (ticketParticipantIds(ticketId).has(bId)) return true;
+  }
+  return false;
+}
+
+// Server-side call permission: staff may call each other freely; customers
+// and clients may only call (and be called by) people on their own tickets.
+// Supervisors have no account and can never take part.
+function canCallUser(caller, callee) {
+  if (!callee || callee.role === 'supervisor') return false;
+  if (STAFF_ROLES.includes(caller.role) && STAFF_ROLES.includes(callee.role)) return true;
+  return sharesTicketWith(caller.id, callee.id);
+}
+
+function isUserOnline(userId) {
+  const set = sseClients.get(userId);
+  return Boolean(set && set.size > 0);
+}
+
 app.get('/api/calls/ice-servers', requireAuth, asyncH(async (req, res) => {
   const { iceServers, turnConfigured } = await callsModule.getIceServers();
   res.json({ iceServers, turnConfigured });
 }));
 
-app.get('/api/calls/history', requireAuth, (req, res) => {
+app.get('/api/calls/users', requireAuth, (req, res) => {
   const rows = db.prepare(
-    `SELECT vc.*, cu.name AS caller_name, ce.name AS callee_name, t.number AS ticket_number
-     FROM voice_calls vc
-     JOIN users cu ON cu.id = vc.caller_id
-     JOIN users ce ON ce.id = vc.callee_id
-     LEFT JOIN tickets t ON t.id = vc.ticket_id
-     WHERE vc.caller_id = ? OR vc.callee_id = ?
-     ORDER BY vc.started_at DESC LIMIT 50`
-  ).all(req.user.id, req.user.id);
+    `SELECT id, name, role, availability FROM users
+     WHERE active = 1 AND account_status = 'Active' AND role != 'supervisor' AND id != ?
+     ORDER BY name`
+  ).all(req.user.id);
+  const items = rows
+    .filter((u) => canCallUser(req.user, u))
+    .map((u) => ({
+      id: u.id,
+      name: u.name,
+      role: u.role,
+      availability: u.availability || null,
+      online: isUserOnline(u.id),
+    }));
+  res.json({ items });
+});
+
+app.get('/api/calls/missed-count', requireAuth, (req, res) => {
+  const row = db.prepare(
+    `SELECT COUNT(*) AS c FROM voice_calls
+     WHERE callee_id = ? AND status IN ('missed', 'cancelled') AND receiver_seen_at IS NULL`
+  ).get(req.user.id);
+  res.json({ count: row.c });
+});
+
+app.post('/api/calls/missed-read', requireAuth, (req, res) => {
+  db.prepare(
+    `UPDATE voice_calls SET receiver_seen_at = ?
+     WHERE callee_id = ? AND status IN ('missed', 'cancelled') AND receiver_seen_at IS NULL`
+  ).run(now(), req.user.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/calls/history', requireAuth, (req, res) => {
+  const seeAll = isAdmin(req.user) && req.query.scope === 'all';
+  const rows = seeAll
+    ? db.prepare(
+      `SELECT vc.*, cu.name AS caller_name, ce.name AS callee_name, t.number AS ticket_number
+       FROM voice_calls vc
+       JOIN users cu ON cu.id = vc.caller_id
+       JOIN users ce ON ce.id = vc.callee_id
+       LEFT JOIN tickets t ON t.id = vc.ticket_id
+       ORDER BY vc.started_at DESC LIMIT 200`
+    ).all()
+    : db.prepare(
+      `SELECT vc.*, cu.name AS caller_name, ce.name AS callee_name, t.number AS ticket_number
+       FROM voice_calls vc
+       JOIN users cu ON cu.id = vc.caller_id
+       JOIN users ce ON ce.id = vc.callee_id
+       LEFT JOIN tickets t ON t.id = vc.ticket_id
+       WHERE vc.caller_id = ? OR vc.callee_id = ?
+       ORDER BY vc.started_at DESC LIMIT 50`
+    ).all(req.user.id, req.user.id);
   res.json(rows.map((r) => ({
     id: r.id, callerId: r.caller_id, callerName: r.caller_name,
     calleeId: r.callee_id, calleeName: r.callee_name,
@@ -2427,27 +2511,29 @@ app.get('/api/calls/history', requireAuth, (req, res) => {
 app.post('/api/calls', requireAuth, asyncH(async (req, res) => {
   const body = req.body || {};
   const calleeId = String(body.calleeId || '');
-  const ticketId = body.ticketId == null ? null : Number(body.ticketId);
+  const ticketId = body.ticketId == null || body.ticketId === '' ? null : Number(body.ticketId);
   if (!calleeId) return res.status(400).json({ error: 'calleeId is required' });
-  if (!ticketId) return res.status(400).json({ error: 'ticketId is required' });
   if (calleeId === req.user.id) return res.status(400).json({ error: 'You cannot call yourself' });
 
-  const ticket = getTicketRow(ticketId);
-  if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
-  if (!canSeeTicket(req.user, ticket)) return res.status(403).json({ error: 'No access to this ticket' });
-
   const callee = db.prepare('SELECT * FROM users WHERE id = ?').get(calleeId);
-  if (!callee || !callee.active || (callee.account_status || 'Active') !== 'Active') {
+  if (!callee || !callee.active || (callee.account_status || 'Active') !== 'Active' || callee.role === 'supervisor') {
     return res.status(400).json({ error: 'That user cannot receive calls' });
   }
-  const participants = new Set([
-    ...ticketConversationParticipants(ticketId, null),
-    ...db.prepare('SELECT user_id FROM ticket_user_tags WHERE ticket_id = ?').all(ticketId).map((r) => r.user_id),
-  ]);
-  const calleeEligible = canSeeTicket(callee, ticket) && (
-    participants.has(calleeId) || isAdmin(callee) || callee.role === 'noc_operator'
-  );
-  if (!calleeEligible) return res.status(403).json({ error: 'That user is not part of this conversation' });
+
+  let ticket = null;
+  if (ticketId) {
+    ticket = getTicketRow(ticketId);
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+    const participants = ticketParticipantIds(ticketId);
+    const callerInTicket = canSeeTicket(req.user, ticket) || participants.has(req.user.id);
+    if (!callerInTicket) return res.status(403).json({ error: 'No access to this ticket' });
+    const calleeEligible = participants.has(calleeId) || (
+      canSeeTicket(callee, ticket) && (isAdmin(callee) || callee.role === 'noc_operator')
+    );
+    if (!calleeEligible) return res.status(403).json({ error: 'That user is not part of this conversation' });
+  } else if (!canCallUser(req.user, callee)) {
+    return res.status(403).json({ error: 'You can only call people on your own tickets' });
+  }
 
   if (activeCallByUser.has(req.user.id)) {
     return res.status(409).json({ error: 'You are already in a call' });
@@ -2472,7 +2558,7 @@ app.post('/api/calls', requireAuth, asyncH(async (req, res) => {
     calleeId,
     calleeName: callee.name,
     ticketId,
-    ticketNumber: ticket.number,
+    ticketNumber: ticket ? ticket.number : '',
     status: 'ringing',
     startedAt,
     answeredAt: null,
@@ -2492,7 +2578,7 @@ app.post('/api/calls', requireAuth, asyncH(async (req, res) => {
   publishCallEvent(calleeId, 'incoming_call', callSessionPublic(session));
   push.sendIncomingCall(db, calleeId, session).catch(() => {});
   audit(actorRef(req.user), 'call.start', 'voice_call', id, { calleeId, ticketId }, clientIp(req));
-  res.status(201).json({ status: 'ringing', callId: id, ...callSessionPublic(session) });
+  res.status(201).json({ status: 'ringing', callId: id, calleeOnline: isUserOnline(calleeId), ...callSessionPublic(session) });
 }));
 
 app.post('/api/calls/:id/signal', requireAuth, (req, res) => {

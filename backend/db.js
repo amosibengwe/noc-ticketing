@@ -373,7 +373,8 @@ db.exec(`
     started_at   TEXT NOT NULL,
     answered_at  TEXT,
     ended_at     TEXT,
-    duration_sec INTEGER NOT NULL DEFAULT 0
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    receiver_seen_at TEXT
   );
 
   CREATE TABLE IF NOT EXISTS audit_log (
@@ -591,6 +592,13 @@ function migrateTicketStates() {
 }
 
 migrateTicketStates();
+
+function migrateVoiceCalls() {
+  const cols = db.prepare('PRAGMA table_info(voice_calls)').all().map((c) => c.name);
+  if (!cols.includes('receiver_seen_at')) db.exec('ALTER TABLE voice_calls ADD COLUMN receiver_seen_at TEXT');
+}
+
+migrateVoiceCalls();
 
 function migrateExternalMessageDeliveries() {
   const cols = db.prepare('PRAGMA table_info(external_message_deliveries)').all().map((c) => c.name);

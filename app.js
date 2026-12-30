@@ -446,6 +446,10 @@ async function markConversationNotificationsOpened(ticket) {
 
 async function openNotificationFromPopup(notification) {
   if (!notification) return;
+  if (notification.type === 'missed_call') {
+    await navigate('calls');
+    return;
+  }
   if (!notification.readAt) {
     try { await markNotificationsOpened([notification.id]); } catch (_) { /* keep notification available */ }
   }
@@ -490,7 +494,7 @@ function syncIncomingNotifications(data, showPopups) {
   if (S.view === 'notifications') renderNotificationList();
 
   if (showPopups) {
-    const popupTypes = new Set(['reply', 'mention', 'ticket_review', 'ticket_closed']);
+    const popupTypes = new Set(['reply', 'mention', 'ticket_review', 'ticket_closed', 'missed_call']);
     for (const item of items) {
       if (!S.seenNotificationIds.has(item.id) && !item.readAt && popupTypes.has(item.type)) {
         showReplyNotificationPopup(item);
@@ -519,7 +523,7 @@ function startReplyNotifications() {
       S.me.unreadNotifications = S.notifications.unread;
       renderTopbar();
       if (S.view === 'notifications') renderNotificationList();
-      if (!notification.readAt && ['reply', 'mention', 'ticket_review', 'ticket_closed'].includes(notification.type)) {
+      if (!notification.readAt && ['reply', 'mention', 'ticket_review', 'ticket_closed', 'missed_call'].includes(notification.type)) {
         showReplyNotificationPopup(notification);
       }
     } catch (_) { /* ignore malformed event */ }
@@ -728,6 +732,7 @@ async function enterApp(me) {
   if (!location.hash) history.replaceState({ view: 'dashboard' }, '', routeHash('dashboard'));
   await renderRouteFromLocation();
   startPolling();
+  refreshMissedCallCount();
   initPullToRefresh();
   startReplyNotifications();
   checkAndroidUpdate();
@@ -840,7 +845,8 @@ const NAV_ITEMS = () => {
       { view: 'data-centres', label: 'Data centres', icon: '◫' },
       { view: 'audit', label: 'Audit log', icon: '◷' },
       { view: 'settings', label: 'Settings', icon: '⚙' },
-    ] : [{ section: 'You' }, { view: 'settings', label: 'Account', icon: '⚙' }]),
+      { view: 'calls', label: 'Calls', icon: '📞', badge: S.missedCallCount || 0 },
+    ] : [{ section: 'You' }, { view: 'settings', label: 'Account', icon: '⚙' }, { view: 'calls', label: 'Calls', icon: '📞', badge: S.missedCallCount || 0 }]),
     { view: 'notifications', label: 'Notifications', icon: '✉', badge: S.notifications.unread },
   ];
   return items;
@@ -860,7 +866,7 @@ function renderNav() {
 
 /* ---------- Router ---------- */
 
-const ROUTE_VIEWS = new Set(['dashboard', 'tickets', 'ticket', 'sla', 'users', 'technicians', 'my-data-centres', 'data-centres', 'audit', 'settings', 'notifications']);
+const ROUTE_VIEWS = new Set(['dashboard', 'tickets', 'ticket', 'sla', 'users', 'technicians', 'my-data-centres', 'data-centres', 'audit', 'settings', 'notifications', 'calls']);
 
 function routeFromLocation() {
   const raw = location.hash.replace(/^#\/?/, '');
@@ -965,6 +971,7 @@ async function renderRouteFromLocation() {
     else if (view === 'audit') await renderAuditView();
     else if (view === 'settings') await renderSettingsView();
     else if (view === 'notifications') await renderNotificationsView();
+    else if (view === 'calls') await renderCallsView();
   } catch (ex) {
     if (ex.status === 403) {
       toast('You do not have access to that section');
@@ -996,6 +1003,7 @@ function startPolling() {
       const n = await api('GET', '/api/notifications');
       syncIncomingNotifications(n, true);
       if (S.view === 'alarms') await loadAlarms({ silent: true });
+      await refreshMissedCallCount();
     } catch (_) { /* keep polling quiet */ }
   }, 3000);
 }
@@ -1011,6 +1019,7 @@ let pullRefreshLastAt = 0;
 
 function pullRefreshAvailable() {
   if (!S.user || pullRefreshBusy) return false;
+  if (window.CallManager && window.CallManager.current) return false; // never refresh mid-call
   if (Date.now() - pullRefreshLastAt < 3000) return false;
   const appView = $('#appView');
   if (!appView || appView.classList.contains('hidden')) return false;
@@ -1353,6 +1362,7 @@ const CallManager = {
         return;
       }
       call.callId = created.callId;
+      if (created.calleeOnline === false) this.setStatus('Calling… (user appears offline)');
       const offer = await call.pc.createOffer();
       await call.pc.setLocalDescription(offer);
       await this.signal(call.callId, 'offer', call.pc.localDescription);
@@ -3262,6 +3272,134 @@ async function renderNotificationsView() {
   renderNotificationList();
 }
 
+/* ============================================================
+   Calls
+   ============================================================ */
+
+function fmtCallDuration(seconds) {
+  const s = Number(seconds) || 0;
+  if (!s) return '—';
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function updateCallsBadge() {
+  const badge = $('#callsMissedBadge');
+  const count = S.missedCallCount || 0;
+  if (badge) {
+    badge.textContent = count;
+    badge.classList.toggle('hidden', !count);
+  }
+}
+
+async function refreshMissedCallCount() {
+  try {
+    const data = await api('GET', '/api/calls/missed-count');
+    const count = data.count || 0;
+    if (count !== (S.missedCallCount || 0)) {
+      S.missedCallCount = count;
+      updateCallsBadge();
+      renderNav();
+    }
+  } catch (_) { /* calls tab badge is best-effort */ }
+}
+
+let callsViewState = { users: [], logs: [], filter: 'all', adminAll: false };
+
+function renderCallUserList() {
+  const host = $('#callUserList');
+  if (!host) return;
+  const query = ($('#callUserSearch')?.value || '').toLowerCase();
+  const users = callsViewState.users.filter((u) => !query || u.name.toLowerCase().includes(query));
+  host.innerHTML = users.length ? users.map((u) => `
+    <div class="call-user-row">
+      <span class="user-avatar" aria-hidden="true">${esc(initials(u.name))}</span>
+      <span class="call-user-main">
+        <strong>${esc(u.name)}</strong>
+        <small>${esc(roleLabel(u.role))} · ${u.online ? 'Online' : 'Offline'}${u.availability ? ` · ${esc(availLabel(u.availability))}` : ''}</small>
+      </span>
+      <span class="online-dot ${u.online ? 'on' : 'off'}" aria-hidden="true"></span>
+      <button type="button" class="btn small primary" data-call-to="${esc(u.id)}" data-call-name="${esc(u.name)}">📞 Call</button>
+    </div>`).join('')
+    : '<p class="muted" style="padding:16px">No one matches. Staff can call any team member; customers and clients only see people on their tickets.</p>';
+}
+
+function renderCallLogList() {
+  const host = $('#callLogList');
+  if (!host) return;
+  const missedOnly = callsViewState.filter === 'missed';
+  const logs = callsViewState.logs.filter((c) => !missedOnly || ['missed', 'cancelled'].includes(c.status));
+  const statusLabel = { ended: 'Completed', ringing: 'Ringing…', accepted: 'Talking', declined: 'Declined', missed: 'Missed', cancelled: 'Missed', busy: 'Busy' };
+  host.innerHTML = logs.length ? logs.map((c) => {
+    const party = callsViewState.adminAll
+      ? `${esc(c.callerName)} → ${esc(c.calleeName)}`
+      : `${c.direction === 'incoming' ? '↙' : '↗'} ${esc(c.otherPartyName)}`;
+    const otherId = c.direction === 'outgoing' ? c.calleeId : c.callerId;
+    const otherName = c.direction === 'outgoing' ? c.calleeName : c.callerName;
+    return `
+    <div class="call-user-row">
+      <span class="call-user-main">
+        <strong>${party}</strong>
+        <small>${esc(fmtDateTime(c.startedAt))} · ${esc(statusLabel[c.status] || c.status)}${c.ticketNumber ? ` · ${esc(c.ticketNumber)}` : ''}</small>
+      </span>
+      <span class="muted">${fmtCallDuration(c.durationSec)}</span>
+      <button type="button" class="btn small ghost" data-call-back="${esc(otherId)}" data-call-back-name="${esc(otherName)}" data-call-back-ticket="${c.ticketId || ''}" data-call-back-number="${esc(c.ticketNumber || '')}">Call back</button>
+    </div>`;
+  }).join('')
+    : `<p class="muted" style="padding:16px">${missedOnly ? 'No missed calls.' : 'No calls yet.'}</p>`;
+  $('#callLogFilterAll')?.classList.toggle('primary', !missedOnly);
+  $('#callLogFilterAll')?.classList.toggle('ghost', missedOnly);
+  $('#callLogFilterMissed')?.classList.toggle('primary', missedOnly);
+  $('#callLogFilterMissed')?.classList.toggle('ghost', !missedOnly);
+}
+
+async function renderCallsView() {
+  const adminAll = Boolean(S.permissions.isAdmin);
+  const [usersRes, logs] = await Promise.all([
+    api('GET', '/api/calls/users').catch(() => ({ items: [] })),
+    api('GET', `/api/calls/history${adminAll ? '?scope=all' : ''}`).catch(() => []),
+  ]);
+  callsViewState = { users: usersRes.items || [], logs: logs || [], filter: callsViewState.filter || 'all', adminAll };
+  renderCallUserList();
+  renderCallLogList();
+
+  const userList = $('#callUserList');
+  if (userList) {
+    userList.onclick = (e) => {
+      const btn = e.target.closest('[data-call-to]');
+      if (!btn) return;
+      CallManager.startOutgoing({ userId: btn.dataset.callTo, name: btn.dataset.callName, ticketId: null, ticketNumber: '' });
+    };
+  }
+  const logList = $('#callLogList');
+  if (logList) {
+    logList.onclick = (e) => {
+      const btn = e.target.closest('[data-call-back]');
+      if (!btn) return;
+      CallManager.startOutgoing({
+        userId: btn.dataset.callBack,
+        name: btn.dataset.callBackName,
+        ticketId: btn.dataset.callBackTicket ? Number(btn.dataset.callBackTicket) : null,
+        ticketNumber: btn.dataset.callBackNumber || '',
+      });
+    };
+  }
+  const search = $('#callUserSearch');
+  if (search && !search.dataset.bound) {
+    search.dataset.bound = '1';
+    search.addEventListener('input', () => renderCallUserList());
+  }
+  const btnAll = $('#callLogFilterAll');
+  const btnMissed = $('#callLogFilterMissed');
+  if (btnAll) btnAll.onclick = () => { callsViewState.filter = 'all'; renderCallLogList(); };
+  if (btnMissed) btnMissed.onclick = () => { callsViewState.filter = 'missed'; renderCallLogList(); };
+
+  // Viewing the Calls tab clears the missed-call badge.
+  try { await api('POST', '/api/calls/missed-read', {}); } catch (_) {}
+  S.missedCallCount = 0;
+  updateCallsBadge();
+  renderNav();
+}
+
 function renderNotificationList() {
   const items = S.notifications.items || [];
   if (!items.length) {
@@ -4051,6 +4189,10 @@ function initEvents() {
     const notif = S.notifications.items.find((n) => n.id === id);
     if (notif && !notif.readAt) {
       try { await markNotificationsOpened([id]); } catch (ex) { return toast(ex.message); }
+    }
+    if (notif && notif.type === 'missed_call') {
+      await navigate('calls');
+      return;
     }
     if (notif && notif.ticketId) {
       await selectTicket(notif.ticketId);

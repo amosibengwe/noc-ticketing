@@ -162,7 +162,9 @@ async function main() {
     const selfCall = await api('POST', '/api/calls', { calleeId: amosId, ticketId }, AMOS);
     check('self-call rejected', selfCall.status === 400);
     const noTicket = await api('POST', '/api/calls', { calleeId: msangiId }, AMOS);
-    check('call without ticket rejected', noTicket.status === 400);
+    check('staff-to-staff call without ticket is allowed', noTicket.status === 201 && noTicket.json.status === 'ringing' && noTicket.json.ticketId === null, noTicket.json);
+    const noTicketDecline = await api('POST', `/api/calls/${noTicket.json.callId}/decline`, {}, MSANGI);
+    check('ticketless call can be declined', noTicketDecline.status === 200);
     const outsiderCallsIn = await api('POST', '/api/calls', { calleeId: amosId, ticketId }, techLogin.cookie);
     check('user without ticket access cannot call into it', outsiderCallsIn.status === 403, outsiderCallsIn.json);
     const callOutsider = await api('POST', '/api/calls', { calleeId: tech.json.user.id, ticketId }, AMOS);
@@ -235,6 +237,21 @@ async function main() {
     check('outsider cannot read call log entry', outsiderView.status === 403);
     const partyView = await api('GET', `/api/calls/${callId1}`, undefined, MSANGI);
     check('participant can read call log entry', partyView.status === 200 && partyView.json.id === callId1);
+
+    /* Calls tab endpoints: callable users, missed count/read, admin scope */
+    const callable = await api('GET', '/api/calls/users', undefined, AMOS);
+    const callableIds = (callable.json.items || []).map((u) => u.id);
+    check('callable users list excludes self and supervisors', callable.status === 200
+      && !callableIds.includes(amosId) && callableIds.includes(msangiId), callable.json);
+    check('callable users carry online status', (callable.json.items || []).every((u) => typeof u.online === 'boolean'));
+
+    const missedBefore = await api('GET', '/api/calls/missed-count', undefined, MSANGI);
+    check('missed count reflects incoming missed calls', missedBefore.json.count >= 1, missedBefore.json);
+    const missedRead = await api('POST', '/api/calls/missed-read', {}, MSANGI);
+    const missedAfter = await api('GET', '/api/calls/missed-count', undefined, MSANGI);
+    check('missed-read clears the count', missedRead.status === 200 && missedAfter.json.count === 0, missedAfter.json);
+    const adminHistory = await api('GET', '/api/calls/history?scope=all', undefined, AMOS);
+    check('admin can view all call logs', adminHistory.status === 200 && (adminHistory.json || []).length >= 3, adminHistory.json);
 
     /* ICE candidate TURN fallback asserted via unit-tested module in delivery flow:
        here we just re-check endpoint shape without credentials. */

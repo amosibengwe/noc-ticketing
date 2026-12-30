@@ -656,6 +656,38 @@
           </div>
         </section>
 
+        <!-- Calls -->
+        <section id="view-calls" class="view hidden">
+          <div class="view-head">
+            <div>
+              <h1>Calls <span class="nav-badge hidden" id="callsMissedBadge">0</span></h1>
+              <p class="view-sub">Voice calls with your team. Staff can call each other; customers and clients can call people on their tickets.</p>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <div class="table-head"><h2>People</h2><span class="muted">Online = app open right now</span></div>
+            <div class="toolbar" style="border:none;padding-bottom:0">
+              <div class="search-wrap">
+                <span class="search-icon" aria-hidden="true">⌕</span>
+                <input id="callUserSearch" type="search" placeholder="Search by name…" aria-label="Search users to call" />
+              </div>
+            </div>
+            <div id="callUserList"><p class="muted" style="padding:16px">Loading…</p></div>
+          </div>
+
+          <div class="table-card" style="margin-top:16px">
+            <div class="table-head">
+              <h2>Call log</h2>
+              <div class="view-actions">
+                <button type="button" class="btn small primary" id="callLogFilterAll">All</button>
+                <button type="button" class="btn small ghost" id="callLogFilterMissed">Missed</button>
+              </div>
+            </div>
+            <div id="callLogList"><p class="muted" style="padding:16px">Loading…</p></div>
+          </div>
+        </section>
+
         <!-- Notifications -->
         <section id="view-notifications" class="view hidden">
           <div class="view-head">
