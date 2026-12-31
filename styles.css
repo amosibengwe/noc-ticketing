@@ -2826,3 +2826,56 @@ button:disabled:hover { transform: none; filter: none; }
 @media (max-width: 640px) {
   .sla-summary-stats { grid-template-columns: 1fr; padding: 12px; }
 }
+
+/* ---------- Activity report modal ---------- */
+.report-modal { width: min(1180px, 100%); }
+.report-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-bottom: 6px; }
+.report-date-field { min-width: 150px; flex: 0 1 170px; }
+.report-shift-field { min-width: 190px; flex: 0 1 210px; }
+.report-time-field { min-width: 110px; flex: 0 1 120px; }
+.report-date-field input, .report-time-field input, .report-shift-field select { width: 100%; }
+.report-shift-hint { margin: 0 0 14px; font-size: 12px; color: var(--muted); }
+.report-shift-hint.is-error { color: var(--p1); }
+.report-period-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px;
+  margin: 0 0 14px; padding: 12px 16px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel-2));
+}
+.report-period-banner .rpb-shift { font-size: 15.5px; font-weight: 800; color: var(--text); letter-spacing: 0.01em; }
+.report-period-banner .rpb-meta { font-size: 12.5px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.report-controls .btn { white-space: nowrap; }
+.report-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 9px; margin-bottom: 14px; }
+.report-stat { border: 1px solid var(--line-2); background: var(--panel-2); border-radius: 11px; padding: 10px 12px; min-width: 0; }
+.report-stat strong { display: block; font-size: 20px; line-height: 1.15; color: var(--text); }
+.report-stat span { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+.report-stat.is-warn strong { color: var(--warn); }
+.report-stat.is-good strong { color: #22c55e; }
+.report-stat.is-bad strong { color: var(--p1); }
+.report-table-card { margin: 0 0 16px; }
+.report-table-card .table-scroll { max-height: 380px; overflow: auto; }
+.report-table td, .report-table th { white-space: nowrap; }
+.report-table td:nth-child(2) { white-space: normal; min-width: 180px; }
+.report-table .report-hours { text-align: right; font-variant-numeric: tabular-nums; }
+.report-email { border-top: 1px solid var(--line); padding-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.report-email h3 { font-size: 14px; margin: 0; }
+.report-recipients { display: flex; flex-wrap: wrap; gap: 8px; max-height: 170px; overflow: auto; padding: 2px; }
+.report-recipient { display: flex; align-items: flex-start; gap: 8px; border: 1px solid var(--line-2); background: var(--panel-2); border-radius: 10px; padding: 8px 10px; cursor: pointer; min-width: 220px; flex: 1 1 240px; }
+.report-recipient input { margin-top: 3px; }
+.report-recipient span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.report-recipient small { color: var(--faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.report-email-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+#reportEmailStatus { color: var(--muted); }
+.report-creators { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: -4px 0 14px; }
+.report-creators:empty { display: none; }
+.report-creators-label { font-size: 12px; color: var(--muted); font-weight: 700; }
+.creator-chip { border: 1px solid var(--line-2); background: var(--panel-2); border-radius: 999px; padding: 4px 11px; font-size: 12px; color: var(--text); white-space: nowrap; }
+.report-creator-cell { white-space: nowrap; font-weight: 600; }
+.queue-head-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
+.live-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; color: #16a34a; border: 1px solid color-mix(in srgb, #22c55e 35%, var(--line)); background: color-mix(in srgb, #22c55e 10%, var(--panel-2)); padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+.live-pill i { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; animation: live-pulse 1.6s ease-in-out infinite; }
+@keyframes live-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.75); } }
+@media (max-width: 640px) {
+  .report-date-field { flex: 1 1 140px; }
+  .report-table-card .table-scroll { max-height: 300px; }
+}

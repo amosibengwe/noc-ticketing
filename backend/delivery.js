@@ -17,7 +17,7 @@ function isWhatsappNumber(value) {
   return typeof value === 'string' && /^\+\d{7,15}$/.test(value.trim());
 }
 
-async function sendEmail(recipient, subject, text) {
+async function sendEmail(recipient, subject, text, options = {}) {
   const host = process.env.SMTP_HOST || 'smtp.gmail.com';
   const port = Number(process.env.SMTP_PORT || 587);
   const user = process.env.SMTP_USER;
@@ -49,7 +49,10 @@ async function sendEmail(recipient, subject, text) {
       greetingTimeout: 10000,
       socketTimeout: 15000,
     });
-    await transport.sendMail({ from, to: recipient, subject, text });
+    const message = { from, to: recipient, subject, text };
+    if (options.html) message.html = options.html;
+    if (Array.isArray(options.attachments) && options.attachments.length) message.attachments = options.attachments;
+    await transport.sendMail(message);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: `SMTP email request failed: ${err.message || String(err)}` };
@@ -113,11 +116,30 @@ function finishDelivery(deliveryId, result) {
   ).run(result.ok ? 'ok' : 'failed', result.ok ? null : result.error, now(), deliveryId);
 }
 
+function descriptionToPlainText(value) {
+  const raw = String(value || '');
+  if (!/<[a-z][\s\S]*>/i.test(raw)) return raw;
+  return raw
+    .replace(/<img\b[^>]*>/gi, '[pasted image]')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(div|p|li)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function buildTicketMessage(ticket, status) {
+  const description = descriptionToPlainText(ticket.description) || '(none)';
   return [
     `Ticket: ${ticket.number}`,
     `Title: ${ticket.title}`,
-    `Description: ${ticket.description || '(none)'}`,
+    `Description: ${description}`,
     `Severity: ${ticket.severity} (${SEV_LABELS[ticket.severity] || ticket.severity})`,
     `Site: ${ticket.dataCentreName || '(none)'}`,
     `Created by: ${ticket.createdByName || '(unknown)'}`,
@@ -142,7 +164,7 @@ function ticketOutboundContext(ticketId) {
   return {
     number: ticket.number,
     title: ticket.title,
-    description: ticket.description || '',
+    description: descriptionToPlainText(ticket.description) || '',
     severity: ticket.severity,
     status: ticket.status,
     dataCentreName: dcRow ? dcRow.name : null,
@@ -160,7 +182,7 @@ function whatsappTemplateParameterValues(ticket, status) {
   return [
     ticket.number,
     ticket.title,
-    ticket.description || '(none)',
+    descriptionToPlainText(ticket.description) || '(none)',
     `${ticket.severity} (${SEV_LABELS[ticket.severity] || ticket.severity})`,
     ticket.dataCentreName || '(none)',
     ticket.createdByName || '(unknown)',

@@ -517,6 +517,8 @@ function startReplyNotifications() {
       const notification = JSON.parse(event.data);
       if (S.seenNotificationIds.has(notification.id)) return;
       S.seenNotificationIds.add(notification.id);
+      // Another operator may have created a ticket or added a reply: refresh shared views.
+      scheduleBoardSync();
       const existing = (S.notifications.items || []).filter((n) => n.id !== notification.id);
       S.notifications.items = [notification, ...existing].slice(0, 50);
       S.notifications.unread = (S.notifications.unread || 0) + (notification.readAt ? 0 : 1);
@@ -535,6 +537,7 @@ function startReplyNotifications() {
     } catch (_) { /* ignore malformed event */ }
   });
   events.onerror = () => { /* browser reconnects automatically */ };
+  startBoardSync();
   if (window.__nocPendingCallAction) {
     window.__nocSkipBrandIntro?.(); // opened from an incoming call: go straight to it
     const pending = window.__nocPendingCallAction;
@@ -548,6 +551,59 @@ function stopReplyNotifications() {
     S.notificationEventSource.close();
     S.notificationEventSource = null;
   }
+  stopBoardSync();
+}
+
+/* ============================================================
+   Shared board live sync
+   Every NOC operator shares the same ticket pool. Polling plus
+   SSE-triggered refresh keeps the queue and open conversation
+   current so operators see tickets/replies from colleagues
+   without a manual reload.
+   ============================================================ */
+
+const BOARD_SYNC_INTERVAL = 15000;
+let boardSyncTimer = null;
+let boardSyncDebounce = null;
+let boardSyncInFlight = false;
+let boardVisibilityBound = false;
+let lastBoardSyncAt = 0;
+
+function scheduleBoardSync(delay = 1200) {
+  if (!S.user) return;
+  clearTimeout(boardSyncDebounce);
+  boardSyncDebounce = setTimeout(() => { syncBoardSilently().catch(() => {}); }, delay);
+}
+
+// Refreshes the shared ticket queue. The open conversation already has its
+// own 10s poller (startTicketPoll), so this only updates the board list.
+async function syncBoardSilently() {
+  if (!S.user || document.hidden || boardSyncInFlight) return;
+  if (S.view !== 'tickets') return;
+  boardSyncInFlight = true;
+  try {
+    await loadTickets();
+    lastBoardSyncAt = Date.now();
+  } catch (_) { /* transient network error; next tick retries */ }
+  finally { boardSyncInFlight = false; }
+}
+
+function startBoardSync() {
+  if (boardSyncTimer) clearInterval(boardSyncTimer);
+  boardSyncTimer = setInterval(() => { syncBoardSilently().catch(() => {}); }, BOARD_SYNC_INTERVAL);
+  if (!boardVisibilityBound) {
+    boardVisibilityBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && S.user && Date.now() - lastBoardSyncAt > 5000) {
+        syncBoardSilently().catch(() => {});
+      }
+    });
+  }
+}
+
+function stopBoardSync() {
+  if (boardSyncTimer) { clearInterval(boardSyncTimer); boardSyncTimer = null; }
+  clearTimeout(boardSyncDebounce);
 }
 
 function openModal(id) {
@@ -716,7 +772,7 @@ async function enterApp(me) {
 
   // Role-based actions: creation buttons exist only for roles that may use them.
   $('#btnNewTicket').classList.toggle('hidden', !S.permissions.canCreateTickets);
-  $('#btnImport').classList.toggle('hidden', !S.permissions.isAdmin);
+  $('#btnImport')?.classList.toggle('hidden', !S.permissions.isAdmin);
 
   applyTheme(document.documentElement.dataset.theme || 'dark', false);
   // Reopened after being swiped away from Recents: replay the opening
@@ -3681,6 +3737,332 @@ async function exportData() {
 }
 
 /* ============================================================
+   Activity report (generate / print / email)
+   ============================================================ */
+
+let reportData = null;
+let reportRecipients = [];
+let reportRange = null;
+
+function localDateInputValue(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function reportShiftRange() {
+  const date = $('#reportDate').value;
+  const startT = $('#reportStart').value || '08:00';
+  const endT = $('#reportEnd').value || '20:00';
+  if (!date) throw new Error('Choose the shift date');
+  const norm = (v) => (v.length === 5 ? `${v}:00` : v);
+  const start = new Date(`${date}T${norm(startT)}`);
+  let end = new Date(`${date}T${norm(endT)}`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw new Error('Invalid shift start/end time');
+  const crossesMidnight = end.getTime() <= start.getTime();
+  if (crossesMidnight) end = new Date(end.getTime() + 24 * 3600 * 1000);
+  const shift = $('#reportShift').value;
+  const shiftName = shift === 'day' ? 'Day shift' : shift === 'night' ? 'Night shift' : 'Custom shift';
+  const fmt = (d) => `${localDateInputValue(d)} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return {
+    from: start.toISOString(),
+    to: end.toISOString(),
+    label: `${shiftName} · ${fmt(start)} → ${fmt(end)}`,
+    crossesMidnight,
+  };
+}
+
+function updateReportShiftHint() {
+  const hint = $('#reportShiftHint');
+  if (!hint) return;
+  try {
+    const r = reportShiftRange();
+    hint.textContent = r.crossesMidnight
+      ? `Window crosses midnight: ${r.label} (local time).`
+      : `Window: ${r.label} (local time).`;
+    hint.classList.remove('is-error');
+  } catch (e) {
+    hint.textContent = e.message;
+    hint.classList.add('is-error');
+  }
+}
+
+function applyReportShiftPreset() {
+  const preset = $('#reportShift').value;
+  if (preset === 'day') { $('#reportStart').value = '08:00'; $('#reportEnd').value = '20:00'; }
+  else if (preset === 'night') { $('#reportStart').value = '20:00'; $('#reportEnd').value = '08:00'; }
+  updateReportShiftHint();
+}
+
+function ticketHoursOpen(t) {
+  const end = t.resolvedAt || t.closedAt || new Date().toISOString();
+  const ms = new Date(end).getTime() - new Date(t.createdAt).getTime();
+  return Math.max(0, Math.round((ms / 3600000) * 10) / 10);
+}
+
+function reportAssigneeNames(t) {
+  const names = (t.assignees || []).map((a) => a.name).filter(Boolean);
+  if (names.length) return names.join(', ');
+  return t.assigneeName || 'Unassigned';
+}
+
+function currentShiftDefault() {
+  const now = new Date();
+  const hour = now.getHours();
+  if (hour >= 8 && hour < 20) {
+    return { date: localDateInputValue(now), shift: 'day', start: '08:00', end: '20:00' };
+  }
+  // 20:00-24:00 -> night shift starts today; 00:00-08:00 -> it started yesterday.
+  const startDate = hour >= 20 ? now : new Date(now.getTime() - 24 * 3600 * 1000);
+  return { date: localDateInputValue(startDate), shift: 'night', start: '20:00', end: '08:00' };
+}
+
+function openReportModal() {
+  const shiftDefault = currentShiftDefault();
+  $('#reportDate').value = shiftDefault.date;
+  $('#reportShift').value = shiftDefault.shift;
+  $('#reportStart').value = shiftDefault.start;
+  $('#reportEnd').value = shiftDefault.end;
+  $('#reportExtraEmails').value = '';
+  $('#reportNote').value = '';
+  $('#reportEmailStatus').textContent = '';
+  reportData = null;
+  reportRange = null;
+  $('#btnPrintReport').disabled = true;
+  $('#btnSendReportEmail').disabled = true;
+  $('#reportSummary').innerHTML = '';
+  $('#reportCreators').innerHTML = '';
+  const banner0 = $('#reportPeriodBanner');
+  if (banner0) { banner0.classList.add('hidden'); banner0.innerHTML = ''; }
+  $('#reportRows').innerHTML = `<tr><td colspan="9" class="muted" style="padding:22px;text-align:center;">Generating the current shift report&hellip;</td></tr>`;
+  openModal('modalReport');
+  updateReportShiftHint();
+  loadReportRecipients();
+  generateActivityReport();
+}
+
+async function loadReportRecipients() {
+  const box = $('#reportRecipients');
+  try {
+    const data = await api('GET', '/api/reports/recipients');
+    reportRecipients = data.items || [];
+    if (!reportRecipients.length) {
+      box.innerHTML = '<span class="muted">No supervisor/management users with email found. Add addresses below.</span>';
+      return;
+    }
+    box.innerHTML = reportRecipients.map((u) => `
+      <label class="report-recipient">
+        <input type="checkbox" value="${esc(u.id)}" checked />
+        <span>
+          <strong>${esc(u.name)}</strong>
+          <small>${esc(roleLabel(u.role))} &middot; ${esc(u.email)}</small>
+        </span>
+      </label>`).join('');
+  } catch (_) {
+    box.innerHTML = '<span class="muted">Could not load recipients. Add addresses below.</span>';
+  }
+}
+
+async function generateActivityReport() {
+  let range;
+  try {
+    range = reportShiftRange();
+  } catch (e) {
+    return toast(e.message);
+  }
+  reportRange = range;
+  updateReportShiftHint();
+  const btn = $('#btnGenerateReport');
+  btn.disabled = true;
+  $('#reportRows').innerHTML = `<tr><td colspan="9" class="muted" style="padding:22px;text-align:center;">Fetching tickets for this shift&hellip;</td></tr>`;
+  try {
+    const qs = new URLSearchParams({ from: range.from, to: range.to, label: range.label }).toString();
+    reportData = await api('GET', `/api/reports/activity?${qs}`);
+    renderActivityReport();
+    $('#btnPrintReport').disabled = false;
+    $('#btnSendReportEmail').disabled = false;
+  } catch (ex) {
+    reportData = null;
+    $('#reportSummary').innerHTML = '';
+    $('#reportCreators').innerHTML = '';
+    const bannerErr = $('#reportPeriodBanner');
+    if (bannerErr) { bannerErr.classList.add('hidden'); bannerErr.innerHTML = ''; }
+    $('#reportRows').innerHTML = `<tr><td colspan="9" class="muted" style="padding:22px;text-align:center;">${esc(ex.message || 'Could not generate report')}</td></tr>`;
+    toast(ex.message || 'Could not generate report');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function reportStatCard(label, value, tone = '') {
+  return `<div class="report-stat ${tone}"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`;
+}
+
+function renderActivityReport() {
+  if (!reportData) return;
+  const s = reportData.summary;
+  const banner = $('#reportPeriodBanner');
+  if (banner) {
+    const period = reportData.range.label || `${reportData.range.from} → ${reportData.range.to}`;
+    banner.classList.remove('hidden');
+    banner.innerHTML = `
+      <span class="rpb-shift">🕒 ${esc(period)}</span>
+      <span class="rpb-meta">Generated ${esc(fmtDateTime(reportData.generatedAt))}${reportData.generatedByName ? ` · by ${esc(reportData.generatedByName)}` : ''}</span>`;
+  }
+  $('#reportSummary').innerHTML = [
+    reportStatCard('Opened', s.opened),
+    reportStatCard('Open now', s.openNow, s.openNow ? 'is-warn' : 'is-good'),
+    reportStatCard('Pending close', s.pendingClose),
+    reportStatCard('Closed', s.closed, 'is-good'),
+    reportStatCard('P1 Critical', s.bySeverity.P1, s.bySeverity.P1 ? 'is-bad' : ''),
+    reportStatCard('P2 Urgent', s.bySeverity.P2, s.bySeverity.P2 ? 'is-warn' : ''),
+    reportStatCard('SLA breached', s.slaBreached, s.slaBreached ? 'is-bad' : 'is-good'),
+    reportStatCard('SLA compliance', s.slaPct == null ? '–' : `${s.slaPct}%`),
+    reportStatCard('Total hours', `${s.hoursTotal}h`),
+    reportStatCard('Avg hours', `${s.avgHours}h`),
+  ].join('');
+
+  const creators = Array.isArray(s.byCreator) ? s.byCreator : [];
+  $('#reportCreators').innerHTML = creators.length
+    ? `<span class="report-creators-label">Created by operator:</span>` + creators.map((c) => `
+        <span class="creator-chip" title="${esc(c.name)} opened ${c.opened} ticket(s), ${c.closed} closed, ${c.hours}h total">
+          <strong>${esc(c.name)}</strong> · ${c.opened} · ${c.hours}h
+        </span>`).join('')
+    : '';
+
+  const rows = reportData.tickets || [];
+  if (!rows.length) {
+    $('#reportRows').innerHTML = `<tr><td colspan="9" class="muted" style="padding:22px;text-align:center;">No tickets opened in this shift.</td></tr>`;
+    return;
+  }
+  $('#reportRows').innerHTML = rows.map((t) => {
+    const sla = slaInfo(t);
+    const hours = t.hoursOpen != null ? t.hoursOpen : ticketHoursOpen(t);
+    return `<tr>
+      <td>
+        <span class="tid">${esc(t.number)}</span>
+        <span class="tsub" title="${esc(fmtDateTime(t.createdAt))}">${esc(fmtDateTime(t.createdAt))}</span>
+      </td>
+      <td class="report-creator-cell">${esc(t.createdByName || 'Unknown')}</td>
+      <td>
+        <div class="t-title" title="${esc(t.title)}">${esc(t.title)}</div>
+        <div class="t-system">${esc(t.system || '')}${t.category ? ` · ${esc(t.category)}` : ''}</div>
+      </td>
+      <td><span class="sev ${sevClass(t.severity)}">${esc(sevLabel(t.severity))}</span></td>
+      <td class="dc-cell"><strong>${esc(t.dataCentreName || '–')}</strong></td>
+      <td><span class="status ${statusClass(t.status)}">${esc(t.status)}</span></td>
+      <td class="assignee ${reportAssigneeNames(t) === 'Unassigned' ? 'unassigned' : ''}">${esc(reportAssigneeNames(t))}</td>
+      <td class="report-hours">${esc(hours)}h</td>
+      <td><span class="sla ${sla.cls}">${esc(sla.text)}<small>${esc(sla.label)}</small></span></td>
+    </tr>`;
+  }).join('');
+}
+
+function reportPrintDocumentHtml() {
+  const s = reportData.summary;
+  const cards = [
+    ['Opened', s.opened], ['Open now', s.openNow], ['Pending close', s.pendingClose], ['Closed', s.closed],
+    ['P1 Critical', s.bySeverity.P1], ['P2 Urgent', s.bySeverity.P2], ['P3 Warning', s.bySeverity.P3], ['P4 Event', s.bySeverity.P4],
+    ['SLA met', s.slaMet], ['Breached', s.slaBreached], ['On track', s.slaOnTrack],
+    ['SLA compliance', s.slaPct == null ? '–' : `${s.slaPct}%`],
+    ['Total hours', `${s.hoursTotal}h`], ['Avg hours', `${s.avgHours}h`],
+  ].map(([label, value]) => `<div class="card"><b>${esc(value)}</b><span>${esc(label)}</span></div>`).join('');
+
+  const creators = Array.isArray(s.byCreator) ? s.byCreator : [];
+  const creatorsHtml = creators.length
+    ? `<div class="creators"><strong>Created by operator:</strong> ${creators.map((c) => `${esc(c.name)} (${c.opened}${c.closed ? `, ${c.closed} closed` : ''}, ${c.hours}h)`).join(' · ')}</div>`
+    : '';
+
+  const rows = (reportData.tickets || []).map((t) => {
+    const sla = slaInfo(t);
+    const hours = t.hoursOpen != null ? t.hoursOpen : ticketHoursOpen(t);
+    return `<tr>
+      <td><strong>${esc(t.number)}</strong><br><small>${esc(fmtDateTime(t.createdAt))}</small></td>
+      <td>${esc(t.createdByName || 'Unknown')}</td>
+      <td>${esc(t.title)}<br><small>${esc(t.system || '')}${t.category ? ` · ${esc(t.category)}` : ''}</small></td>
+      <td>${esc(t.severity)} ${esc(sevLabel(t.severity))}</td>
+      <td>${esc(t.dataCentreName || '–')}</td>
+      <td>${esc(t.status)}</td>
+      <td>${esc(reportAssigneeNames(t))}</td>
+      <td class="num">${esc(hours)}h</td>
+      <td>${esc(sla.text)} ${esc(sla.label || '')}</td>
+    </tr>`;
+  }).join('');
+
+  const periodLabel = reportData.range.label || `${reportData.range.from} → ${reportData.range.to}`;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>NOC Shift Report ${esc(periodLabel)}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: Segoe UI, Arial, sans-serif; color: #16283a; margin: 0; padding: 24px; }
+    h1 { margin: 0 0 4px; font-size: 22px; }
+    .meta { color: #33475b; font-size: 12.5px; font-weight: 600; margin-bottom: 14px; }
+    .meta .period { display: block; font-size: 15px; font-weight: 800; color: #0f2740; margin-bottom: 3px; }
+    .cards { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; margin-bottom: 12px; }
+    .card { border: 1px solid #dbe4ee; border-radius: 10px; padding: 9px 11px; }
+    .card b { display: block; font-size: 18px; }
+    .card span { font-size: 10.5px; color: #5b7186; }
+    .creators { font-size: 11.5px; color: #33475b; margin: 0 0 12px; padding: 8px 11px; background: #f1f7fc; border: 1px solid #dbe4ee; border-radius: 9px; }
+    table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    th { background: #0f2740; color: #e6f1fb; text-align: left; padding: 7px 8px; }
+    td { padding: 7px 8px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    small { color: #7a8ca0; }
+    .foot { margin-top: 12px; color: #7a8ca0; font-size: 10.5px; }
+    @media print { body { padding: 8mm; } .card, table { page-break-inside: avoid; } }
+  </style></head><body>
+  <h1>NOC shift activity report</h1>
+  <div class="meta"><span class="period">🕒 ${esc(periodLabel)}</span>Generated ${esc(fmtDateTime(reportData.generatedAt))}${reportData.generatedByName ? ` by <strong>${esc(reportData.generatedByName)}</strong>` : ''}</div>
+  <div class="cards">${cards}</div>
+  ${creatorsHtml}
+  <table>
+    <thead><tr><th>Ticket / Opened</th><th>Created by</th><th>Alert / System</th><th>Severity</th><th>Data centre</th><th>Status</th><th>Assigned</th><th class="num">Hours</th><th>SLA</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="9" style="text-align:center;color:#5b7186;padding:20px;">No tickets opened in this shift.</td></tr>`}</tbody>
+  </table>
+  <div class="foot">Hours = creation to resolution/closure (or current time for open tickets). SLA uses the configured resolve target.</div>
+  <script>window.addEventListener('load', function(){ setTimeout(function(){ window.print(); }, 300); });<\/script>
+  </body></html>`;
+}
+
+function printActivityReport() {
+  if (!reportData) return;
+  const win = window.open('', '_blank');
+  if (!win) return toast('Allow pop-ups to print or save the report as PDF');
+  win.document.open();
+  win.document.write(reportPrintDocumentHtml());
+  win.document.close();
+}
+
+async function sendActivityReportEmail() {
+  if (!reportData) return toast('Generate the report first');
+  const ids = $$('#reportRecipients input[type="checkbox"]:checked').map((c) => c.value);
+  const extra = $('#reportExtraEmails').value.trim();
+  if (!ids.length && !extra) return toast('Select recipients or enter email addresses');
+  if (!reportRange) return toast('Generate the report for a shift first');
+  const btn = $('#btnSendReportEmail');
+  const status = $('#reportEmailStatus');
+  btn.disabled = true;
+  status.textContent = 'Sending…';
+  try {
+    const result = await api('POST', '/api/reports/activity/email', {
+      from: reportRange.from,
+      to: reportRange.to,
+      label: reportRange.label,
+      recipientIds: ids,
+      extraEmails: extra,
+      note: $('#reportNote').value,
+    });
+    status.textContent = `Sent to ${result.recipients.length} recipient${result.recipients.length === 1 ? '' : 's'}: ${result.recipients.join(', ')}`;
+    toast('Activity report emailed');
+  } catch (ex) {
+    status.textContent = '';
+    toast(ex.message || 'Could not send report');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ============================================================
    Wiring
    ============================================================ */
 
@@ -4015,7 +4397,11 @@ function initEvents() {
   $('#btnNewTicket').addEventListener('click', () => { resetNewForm(); populateDcSelects(); populateSupervisorSelect(); openModal('modalNew'); });
   $('#formNew').addEventListener('submit', submitNewTicket);
   $('#fSite').addEventListener('change', refreshFormAssignees);
-  $('#formNew').addEventListener('input', (e) => { if (e.target.classList.contains('invalid')) e.target.classList.remove('invalid'); });
+  $('#formNew').addEventListener('input', (e) => {
+    const t = e.target;
+    const invalidEl = t.classList?.contains('invalid') ? t : t.closest?.('.invalid');
+    if (invalidEl) invalidEl.classList.remove('invalid');
+  });
   $('#btnNewFileUpload').addEventListener('click', (e) => {
     e.stopPropagation();
     const menu = $('#newTicketAttachMenu');
@@ -4042,6 +4428,24 @@ function initEvents() {
     addNewTicketFiles(e.target.files);
     e.target.value = '';
   });
+  $('#fDescription').addEventListener('paste', (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageItems = items.filter((item) => item.kind === 'file' && /^image\//i.test(item.type));
+    if (!imageItems.length) return; // allow normal text paste
+    const files = imageItems.map((item, i) => {
+      const file = item.getAsFile();
+      if (!file) return null;
+      const type = (file.type || 'image/png').toLowerCase();
+      const extByType = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+      const ext = extByType[type];
+      if (!ext) return null;
+      const name = `pasted-image-${Date.now()}-${i + 1}.${ext}`;
+      return new File([file], name, { type, lastModified: Date.now() });
+    }).filter(Boolean);
+    if (!files.length) return;
+    e.preventDefault();
+    addNewTicketFiles(files);
+  });
   $('#newTicketFiles').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-remove-new-file]');
     if (!btn) return;
@@ -4063,9 +4467,21 @@ function initEvents() {
     window.location.href = `mailto:${address}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent($('#nMessage').value)}`;
   });
 
-  // Export / legacy import
-  $('#btnExport').addEventListener('click', exportData);
-  $('#btnImport').addEventListener('click', openLegacyImport);
+  // Export / legacy import (toolbar buttons removed; bindings kept optional)
+  $('#btnExport')?.addEventListener('click', exportData);
+  $$('.js-open-report').forEach((btn) => btn.addEventListener('click', openReportModal));
+  $('#btnGenerateReport').addEventListener('click', generateActivityReport);
+  $('#btnPrintReport').addEventListener('click', printActivityReport);
+  $('#btnSendReportEmail').addEventListener('click', sendActivityReportEmail);
+  $('#reportShift').addEventListener('change', applyReportShiftPreset);
+  $('#reportDate').addEventListener('change', updateReportShiftHint);
+  ['#reportStart', '#reportEnd'].forEach((selector) => {
+    $(selector).addEventListener('change', () => {
+      $('#reportShift').value = 'custom';
+      updateReportShiftHint();
+    });
+  });
+  $('#btnImport')?.addEventListener('click', openLegacyImport);
   $('#btnLegacyConfirm').addEventListener('click', confirmLegacyImport);
   $('#btnLegacyImport').addEventListener('click', openLegacyImport);
 

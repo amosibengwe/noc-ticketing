@@ -31,7 +31,7 @@ const ROOT = path.join(__dirname, '..');
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 const mobileApiUrl = process.env.NOC_SERVER_URL ? new URL(process.env.NOC_SERVER_URL) : null;
 if (mobileApiUrl && (mobileApiUrl.protocol !== 'https:' || mobileApiUrl.username || mobileApiUrl.password)) {
@@ -548,6 +548,256 @@ function slaPerformanceForUser(user) {
     tickets: tickets.slice(0, 200),
     policy,
   };
+}
+
+/* ============================================================
+   Activity report (operator report + email to supervisors/PM)
+   ============================================================ */
+
+function parseReportBoundary(value, endOfDay = false) {
+  const raw = String(value || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return new Date(`${raw}T${endOfDay ? '23:59:59.999' : '00:00:00'}`);
+  }
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function reportDateBoundaries(from, to) {
+  const today = new Date().toISOString().slice(0, 10);
+  let start = parseReportBoundary(from, false);
+  let end = parseReportBoundary(to, true);
+  if (!start && !end) {
+    start = new Date(`${today}T00:00:00`);
+    end = new Date(`${today}T23:59:59.999`);
+  } else if (!start) {
+    start = new Date(end);
+    start.setHours(0, 0, 0, 0);
+  } else if (!end) {
+    end = new Date(start);
+    end.setHours(23, 59, 59, 999);
+  }
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start.getTime() >= end.getTime()) {
+    const err = new Error('Invalid report period (check date and shift start/end times)');
+    err.status = 400;
+    throw err;
+  }
+  return { start: start.toISOString(), end: end.toISOString() };
+}
+
+function activityReportForUser(user, { from, to, label } = {}) {
+  const boundaries = reportDateBoundaries(from, to);
+  const range = {
+    from: boundaries.start,
+    to: boundaries.end,
+    label: String(label || '').trim().slice(0, 160) || `${boundaries.start} → ${boundaries.end}`,
+  };
+  const scope = ticketScopeClause(user, 't');
+  const rows = db.prepare(
+    `${TICKET_SELECT} WHERE (${scope.sql}) AND t.created_at >= ? AND t.created_at <= ? ORDER BY t.created_at DESC`
+  ).all(...scope.params, boundaries.start, boundaries.end);
+
+  const policy = getSetting('sla', {}) || {};
+  const nowMs = Date.now();
+  const tickets = rows.map((row) => {
+    const t = ticketPublic(row);
+    const endIso = t.resolvedAt || t.closedAt || new Date(nowMs).toISOString();
+    const createdMs = new Date(t.createdAt).getTime();
+    const endMs = new Date(endIso).getTime();
+    const hoursOpen = Math.max(0, (endMs - createdMs) / 3600000);
+    const targetMinutes = Number(policy[t.severity]?.resolve) || null;
+    const elapsedMinutes = Math.max(0, (endMs - createdMs) / 60000);
+    let slaState = 'none';
+    if (targetMinutes) {
+      if (t.resolvedAt || t.closedAt) slaState = elapsedMinutes <= targetMinutes ? 'met' : 'breached';
+      else slaState = elapsedMinutes <= targetMinutes ? 'on-track' : 'breached';
+    }
+    t.hoursOpen = Math.round(hoursOpen * 10) / 10;
+    t.reportSla = { targetMinutes, elapsedMinutes: Math.round(elapsedMinutes), state: slaState };
+    return t;
+  });
+
+  const bySeverity = { P1: 0, P2: 0, P3: 0, P4: 0 };
+  const creatorMap = new Map();
+  let openNow = 0;
+  let pendingClose = 0;
+  let closed = 0;
+  let slaMet = 0;
+  let slaBreached = 0;
+  let slaOnTrack = 0;
+  let hoursTotal = 0;
+  for (const t of tickets) {
+    bySeverity[t.severity] = (bySeverity[t.severity] || 0) + 1;
+    if (t.status === 'Closed') closed += 1;
+    else if (t.status === 'Pending close') pendingClose += 1;
+    else openNow += 1;
+    if (t.reportSla.state === 'met') slaMet += 1;
+    else if (t.reportSla.state === 'on-track') slaOnTrack += 1;
+    else if (t.reportSla.state === 'breached') slaBreached += 1;
+    hoursTotal += t.hoursOpen;
+
+    const creatorName = t.createdByName || 'Unknown operator';
+    const creator = creatorMap.get(creatorName) || { name: creatorName, opened: 0, closed: 0, hours: 0 };
+    creator.opened += 1;
+    if (t.status === 'Closed') creator.closed += 1;
+    creator.hours += t.hoursOpen;
+    creatorMap.set(creatorName, creator);
+  }
+  const byCreator = [...creatorMap.values()]
+    .map((c) => ({ ...c, hours: Math.round(c.hours * 10) / 10 }))
+    .sort((a, b) => b.opened - a.opened || a.name.localeCompare(b.name));
+  const slaDecided = slaMet + slaBreached;
+  return {
+    kind: 'activity',
+    generatedAt: now(),
+    generatedByName: user.name || '',
+    range,
+    summary: {
+      opened: tickets.length,
+      openNow,
+      pendingClose,
+      closed,
+      bySeverity,
+      slaMet,
+      slaBreached,
+      slaOnTrack,
+      slaPct: slaDecided ? Math.round((slaMet / slaDecided) * 100) : null,
+      hoursTotal: Math.round(hoursTotal * 10) / 10,
+      avgHours: tickets.length ? Math.round((hoursTotal / tickets.length) * 10) / 10 : 0,
+      byCreator,
+    },
+    tickets,
+  };
+}
+
+function reportEsc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function reportSlaText(t) {
+  const state = t.reportSla?.state;
+  if (state === 'met') return 'Met';
+  if (state === 'on-track') return 'On track';
+  if (state === 'breached') return 'Breached';
+  return '–';
+}
+
+function reportAssigneeText(t) {
+  const names = (t.assignees || []).map((a) => a.name).filter(Boolean);
+  if (names.length) return names.join(', ');
+  return t.assigneeName || 'Unassigned';
+}
+
+function activityReportText(report, { note = '' } = {}) {
+  const s = report.summary;
+  const period = report.range.label || `${report.range.from} → ${report.range.to}`;
+  const lines = [
+    `NOC SHIFT ACTIVITY REPORT (${period})`,
+    `Generated: ${report.generatedAt}${report.generatedByName ? ` by ${report.generatedByName}` : ''}`,
+    '',
+    `Opened: ${s.opened} | Open: ${s.openNow} | Pending close: ${s.pendingClose} | Closed: ${s.closed}`,
+    `Severity - P1 Critical: ${s.bySeverity.P1}, P2 Urgent: ${s.bySeverity.P2}, P3 Warning: ${s.bySeverity.P3}, P4 Event: ${s.bySeverity.P4}`,
+    `SLA met: ${s.slaMet} | Breached: ${s.slaBreached} | On track: ${s.slaOnTrack}${s.slaPct != null ? ` | Compliance: ${s.slaPct}%` : ''}`,
+    `Total open hours: ${s.hoursTotal}h | Average: ${s.avgHours}h`,
+  ];
+  if (Array.isArray(s.byCreator) && s.byCreator.length) {
+    lines.push('', 'BY OPERATOR (created)');
+    for (const c of s.byCreator) {
+      lines.push(`- ${c.name}: ${c.opened} ticket${c.opened === 1 ? '' : 's'} (${c.closed} closed, ${c.hours}h total)`);
+    }
+  }
+  if (note && note.trim()) lines.push('', `Note: ${note.trim()}`);
+  lines.push('', 'TICKETS', '-------');
+  if (!report.tickets.length) lines.push('No tickets opened in this period.');
+  for (const t of report.tickets) {
+    lines.push(
+      [
+        t.number,
+        `By:${t.createdByName || 'Unknown'}`,
+        `[${t.severity}]`,
+        t.status,
+        `${t.hoursOpen}h`,
+        `SLA:${reportSlaText(t)}`,
+        t.dataCentreName || '–',
+        `Assigned:${reportAssigneeText(t)}`,
+        t.title,
+      ].join(' | ')
+    );
+  }
+  return lines.join('\n');
+}
+
+function activityReportHtml(report, { note = '' } = {}) {
+  const s = report.summary;
+  const cell = 'padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;vertical-align:top;';
+  const headCell = 'padding:9px 10px;background:#0f2740;color:#e6f1fb;font-size:11px;text-transform:uppercase;letter-spacing:.03em;text-align:left;';
+  const cards = [
+    ['Opened', s.opened], ['Open now', s.openNow], ['Pending close', s.pendingClose], ['Closed', s.closed],
+    ['P1 Critical', s.bySeverity.P1], ['P2 Urgent', s.bySeverity.P2], ['P3 Warning', s.bySeverity.P3], ['P4 Event', s.bySeverity.P4],
+    ['SLA met', s.slaMet], ['Breached', s.slaBreached], ['On track', s.slaOnTrack],
+    ['SLA compliance', s.slaPct == null ? '–' : `${s.slaPct}%`],
+    ['Total hours', `${s.hoursTotal}h`], ['Avg hours/ticket', `${s.avgHours}h`],
+  ].map(([label, value]) => `
+    <td style="padding:6px;">
+      <div style="border:1px solid #dbe4ee;border-radius:10px;padding:10px 12px;background:#f7fafd;min-width:96px;">
+        <div style="font-size:20px;font-weight:700;color:#0f2740;">${reportEsc(value)}</div>
+        <div style="font-size:11px;color:#5b7186;margin-top:2px;">${reportEsc(label)}</div>
+      </div>
+    </td>`).join('');
+
+  const creatorChips = (s.byCreator || []).length ? `
+    <div style="background:#fff;border-left:1px solid #dbe4ee;border-right:1px solid #dbe4ee;padding:12px 18px 4px;">
+      <div style="font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#5b7186;margin-bottom:7px;">Tickets created by operator</div>
+      <div>${s.byCreator.map((c) => `
+        <span style="display:inline-block;border:1px solid #dbe4ee;background:#f1f7fc;border-radius:999px;padding:5px 12px;margin:0 6px 6px 0;font-size:12px;color:#0f2740;">
+          <strong>${reportEsc(c.name)}</strong> · ${c.opened} ticket${c.opened === 1 ? '' : 's'} · ${c.hours}h
+        </span>`).join('')}
+      </div>
+    </div>` : '';
+
+  const rows = report.tickets.length ? report.tickets.map((t) => {
+    const slaColor = t.reportSla?.state === 'breached' ? '#b91c1c'
+      : t.reportSla?.state === 'met' ? '#15803d'
+      : t.reportSla?.state === 'on-track' ? '#0369a1' : '#5b7186';
+    return `<tr>
+      <td style="${cell}white-space:nowrap;"><strong>${reportEsc(t.number)}</strong><br><span style="color:#7a8ca0;font-size:11px;">${reportEsc((t.createdAt || '').replace('T', ' ').slice(0, 16))}</span></td>
+      <td style="${cell}white-space:nowrap;">${reportEsc(t.createdByName || 'Unknown')}</td>
+      <td style="${cell}"><strong>${reportEsc(t.title)}</strong><br><span style="color:#5b7186;font-size:11px;">${reportEsc(t.system || '')}${t.category ? ` · ${reportEsc(t.category)}` : ''}</span></td>
+      <td style="${cell}white-space:nowrap;">${reportEsc(t.severity)} ${reportEsc(SEVERITY_LABELS[t.severity] || '')}</td>
+      <td style="${cell}">${reportEsc(t.dataCentreName || '–')}</td>
+      <td style="${cell}white-space:nowrap;">${reportEsc(t.status)}</td>
+      <td style="${cell}">${reportEsc(reportAssigneeText(t))}</td>
+      <td style="${cell}text-align:right;white-space:nowrap;">${reportEsc(t.hoursOpen)}h</td>
+      <td style="${cell}white-space:nowrap;color:${slaColor};font-weight:600;">${reportSlaText(t)}</td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="9" style="${cell}text-align:center;color:#5b7186;padding:24px;">No tickets opened in this period.</td></tr>`;
+
+  return `<!doctype html><html><body style="margin:0;background:#eef3f8;font-family:Segoe UI,Arial,sans-serif;color:#16283a;">
+  <div style="max-width:1180px;margin:0 auto;padding:24px;">
+    <div style="background:#0f2740;color:#fff;border-radius:14px 14px 0 0;padding:20px 24px;">
+      <h1 style="margin:0;font-size:20px;">NOC Shift Activity Report</h1>
+      <p style="margin:9px 0 0;color:#ffffff;font-size:15.5px;font-weight:800;line-height:1.35;">🕒 ${reportEsc(report.range.label || `${report.range.from} → ${report.range.to}`)}</p>
+      <p style="margin:5px 0 0;color:#cfe2f5;font-size:12px;font-weight:600;">Generated ${reportEsc((report.generatedAt || '').replace('T', ' ').slice(0, 16))}${report.generatedByName ? ` by ${reportEsc(report.generatedByName)}` : ''}</p>
+    </div>
+    <div style="background:#fff;padding:16px 18px;border:1px solid #dbe4ee;border-top:none;">
+      <table style="border-collapse:collapse;width:100%;"><tr>${cards}</tr></table>
+      ${note && note.trim() ? `<p style="background:#f1f7fc;border-left:3px solid #0ea5e9;padding:10px 12px;font-size:13px;margin:12px 0 4px;">${reportEsc(note.trim())}</p>` : ''}
+    </div>
+    ${creatorChips}
+    <div style="background:#fff;border:1px solid #dbe4ee;border-top:none;border-radius:0 0 14px 14px;overflow:hidden;">
+      <table style="border-collapse:collapse;width:100%;">
+        <thead><tr>
+          <th style="${headCell}">Ticket / Opened</th><th style="${headCell}">Created by</th><th style="${headCell}">Alert / System</th><th style="${headCell}">Severity</th>
+          <th style="${headCell}">Data centre</th><th style="${headCell}">Status</th><th style="${headCell}">Assigned</th>
+          <th style="${headCell}text-align:right;">Hours</th><th style="${headCell}">SLA</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <p style="color:#7a8ca0;font-size:11px;margin-top:14px;">Hours = time from ticket creation to resolution/closure (or current time for open tickets). SLA uses the configured resolve target.</p>
+  </div></body></html>`;
 }
 
 function mePayload(user) {
@@ -2721,6 +2971,82 @@ app.get('/api/settings', requireAuth, (req, res) => {
 app.get('/api/sla-performance', requireAuth, (req, res) => {
   res.json(slaPerformanceForUser(req.user));
 });
+
+/* ---------- Activity reports ---------- */
+
+app.get('/api/reports/activity', requireAuth, (req, res) => {
+  try {
+    res.json(activityReportForUser(req.user, {
+      from: req.query.from,
+      to: req.query.to,
+      label: req.query.label,
+    }));
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message || 'Could not build report' });
+  }
+});
+
+app.get('/api/reports/recipients', requireAuth, (req, res) => {
+  const rows = db.prepare(
+    `SELECT id, name, email, role FROM users
+     WHERE active = 1 AND email IS NOT NULL AND TRIM(email) != ''
+       AND role IN ('supervisor','management','admin','super_admin')
+     ORDER BY CASE role WHEN 'supervisor' THEN 0 WHEN 'management' THEN 1 ELSE 2 END, name`
+  ).all();
+  res.json({ items: rows });
+});
+
+app.post('/api/reports/activity/email', requireAuth, asyncH(async (req, res) => {
+  const body = req.body || {};
+  const report = activityReportForUser(req.user, { from: body.from, to: body.to, label: body.label });
+
+  const ids = Array.isArray(body.recipientIds) ? body.recipientIds.map(String) : [];
+  const addresses = [];
+  if (ids.length) {
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = db.prepare(
+      `SELECT email FROM users
+       WHERE active = 1 AND email IS NOT NULL AND TRIM(email) != '' AND id IN (${placeholders})`
+    ).all(...ids);
+    addresses.push(...rows.map((r) => r.email));
+  }
+
+  const extraRaw = Array.isArray(body.extraEmails) ? body.extraEmails.join(',') : String(body.extraEmails || '');
+  for (const address of extraRaw.split(/[,;\s]+/).map((value) => value.trim()).filter(Boolean)) {
+    if (!delivery.isEmail(address)) return res.status(400).json({ error: `Invalid email address: ${address}` });
+    addresses.push(address);
+  }
+
+  const recipients = [...new Map(addresses.map((address) => [address.toLowerCase(), address])).values()];
+  if (!recipients.length) {
+    return res.status(400).json({ error: 'Select at least one recipient or enter a valid email address' });
+  }
+
+  const note = String(body.note || '').slice(0, 4000);
+  const subject = String(body.subject || '').trim().slice(0, 200)
+    || `NOC Shift Report — ${report.range.label || report.range.from}`;
+  const html = activityReportHtml(report, { note });
+  const text = activityReportText(report, { note });
+
+  const result = await delivery.sendEmail(recipients.join(', '), subject, text, { html });
+  audit(
+    actorRef(req.user),
+    'report.activity_email',
+    'report',
+    null,
+    {
+      from: report.range.from,
+      to: report.range.to,
+      tickets: report.summary.opened,
+      recipients,
+      ok: Boolean(result.ok),
+      error: result.error || null,
+    },
+    clientIp(req)
+  );
+  if (!result.ok) return res.status(502).json({ error: result.error || 'Email could not be sent' });
+  res.json({ ok: true, recipients, tickets: report.summary.opened });
+}));
 
 app.put('/api/settings/sla', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {
   const body = req.body || {};

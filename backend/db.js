@@ -671,7 +671,7 @@ const KNOWN_AIVA_SITE_ID = '676113d6dda5c31fed4b0470';
 
 const INITIAL_ADMINS = [
   { name: 'Amos', email: 'amos.michael@globotech.africa' },
-  { name: 'Msangi', email: 'msangiibrahim5@gmail.com' },
+  { name: 'Msangi', email: 'noc.globotech@gmail.com' },
 ];
 
 function writeSetupTokenFile(entries) {

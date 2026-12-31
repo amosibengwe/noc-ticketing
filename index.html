@@ -131,7 +131,9 @@
               <h1 id="dashTitle">Dashboard</h1>
               <p class="view-sub" id="dashSub"></p>
             </div>
-            <div class="view-actions" id="dashActions"></div>
+            <div class="view-actions" id="dashActions">
+              <button class="btn primary js-open-report" type="button">📊 Generate report</button>
+            </div>
           </div>
           <div id="dashContent"></div>
         </section>
@@ -170,8 +172,7 @@
               <p class="view-sub" id="ticketsSub">Incidents and alerts tracked in the system.</p>
             </div>
             <div class="view-actions">
-              <button class="btn ghost" id="btnImport" type="button">Import</button>
-              <button class="btn ghost" id="btnExport" type="button">Export</button>
+              <button class="btn ghost js-open-report" id="btnReport" type="button">📊 Report</button>
               <button class="btn primary" id="btnNewTicket" type="button">+ New alert ticket</button>
             </div>
           </div>
@@ -209,7 +210,10 @@
             <div class="table-card">
               <div class="table-head">
                 <h2>Ticket queue</h2>
-                <span id="queueCount" class="muted"></span>
+                <div class="queue-head-meta">
+                  <span id="queueCount" class="muted"></span>
+                  <span class="live-pill" id="boardLivePill" title="Shared live board: new tickets and replies from every NOC operator appear here automatically."><i></i> Live · shared board</span>
+                </div>
               </div>
               <div class="table-scroll">
                 <table class="ticket-table">
@@ -786,7 +790,7 @@
                 <button type="button" id="btnNewChooseFiles"><span aria-hidden="true">▤</span> Upload file</button>
                 <button type="button" id="btnNewCamera"><span aria-hidden="true">◉</span> Camera</button>
               </div>
-              <textarea id="fDescription" rows="4" placeholder="What the monitoring system reported, observed symptoms, scope, and immediate checks performed…"></textarea>
+              <textarea id="fDescription" rows="4" placeholder="What the monitoring system reported, observed symptoms, scope, and immediate checks performed… (paste screenshots here to attach)"></textarea>
               <input type="file" id="newTicketFileInput" accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.jpg,.jpeg,.png,.webp,.gif" multiple hidden />
             </div>
             <div id="newTicketEvidencePanel" class="evidence-field hidden">
@@ -833,6 +837,84 @@
         <button class="btn ghost" id="btnCopyNotify" type="button">Copy message</button>
         <button class="btn ghost" id="btnEmailNotify" type="button">Open email</button>
         <button class="btn primary" id="btnSendNotify" type="button">Send notification</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Activity report modal -->
+  <div class="modal-backdrop hidden" id="modalReport" role="dialog" aria-modal="true" aria-labelledby="reportModalTitle">
+    <div class="modal modal-xl report-modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="reportModalTitle">NOC activity report</h2>
+          <p class="modal-sub">Daily shift report: pick the date and shift hours (Day 08:00–20:00, Night 20:00–08:00), then generate. Includes tickets opened in that shift, hours, severity, data centre, status, assignment and SLA.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalReport" aria-label="Close">×</button>
+      </div>
+
+      <div class="report-controls">
+        <label class="field report-date-field">Shift date
+          <input type="date" id="reportDate" />
+        </label>
+        <label class="field report-shift-field">Shift
+          <select id="reportShift">
+            <option value="day">Day · 08:00–20:00</option>
+            <option value="night">Night · 20:00–08:00</option>
+            <option value="custom">Custom hours</option>
+          </select>
+        </label>
+        <label class="field report-time-field">Start
+          <input type="time" id="reportStart" value="08:00" />
+        </label>
+        <label class="field report-time-field">End
+          <input type="time" id="reportEnd" value="20:00" />
+        </label>
+        <button class="btn primary" id="btnGenerateReport" type="button">Fetch report</button>
+        <button class="btn ghost" id="btnPrintReport" type="button" disabled>Print / PDF</button>
+      </div>
+      <p class="report-shift-hint" id="reportShiftHint"></p>
+
+      <div id="reportPeriodBanner" class="report-period-banner hidden" aria-live="polite"></div>
+
+      <div id="reportSummary" class="report-summary" aria-live="polite"></div>
+      <div id="reportCreators" class="report-creators" aria-live="polite"></div>
+
+      <div class="table-card report-table-card">
+        <div class="table-scroll">
+          <table class="ticket-table report-table">
+            <thead>
+              <tr>
+                <th>Ticket / Opened</th>
+                <th>Created by</th>
+                <th>Alert / System</th>
+                <th>Severity</th>
+                <th>Data centre</th>
+                <th>Status</th>
+                <th>Assigned</th>
+                <th class="center">Hours</th>
+                <th>SLA</th>
+              </tr>
+            </thead>
+            <tbody id="reportRows">
+              <tr><td colspan="9" class="muted" style="padding:22px;text-align:center;">Choose a shift and click Fetch report.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="report-email">
+        <h3>Send to supervisor / management</h3>
+        <div id="reportRecipients" class="report-recipients"><span class="muted">Loading recipients…</span></div>
+        <label class="field">Additional email addresses (comma separated)
+          <input type="text" id="reportExtraEmails" placeholder="pm@globotech.africa, director@example.com" />
+        </label>
+        <label class="field">Note (optional)
+          <textarea id="reportNote" rows="2" placeholder="Short note to include in the email"></textarea>
+        </label>
+        <div class="report-email-actions">
+          <button class="btn primary" id="btnSendReportEmail" type="button" disabled>Email report</button>
+          <span id="reportEmailStatus" class="small-note" role="status"></span>
+        </div>
       </div>
     </div>
   </div>

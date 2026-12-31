@@ -42,7 +42,7 @@ repo for reference but no longer runs the application.
 On first start the system creates two Super Administrator accounts as **pending**:
 
 - Amos â€“ `amos.michael@globotech.africa`
-- Msangi â€“ `msangiibrahim5@gmail.com`
+- Msangi â€“ `noc.globotech@gmail.com`
 
 Nobody gets admin access just by using one of those emails. Each account is
 activated with a **one-time setup token** generated at first start:
