@@ -24,6 +24,7 @@ const aiva = require('./aiva');
 const delivery = require('./delivery');
 const push = require('./push');
 const callsModule = require('./calls');
+const reportShareRouter = require('./reportShare');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -73,7 +74,9 @@ app.use(attachUser);
 // CSRF: state-changing requests require the app header; cross-origin app
 // requests can send it only after the allowlisted CORS preflight above.
 app.use((req, res, next) => {
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+  // Meta WhatsApp webhook calls back without the app's CSRF header.
+  const isWhatsAppWebhook = req.path === '/api/whatsapp/webhook';
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && !isWhatsAppWebhook) {
     if (req.headers['x-requested-with'] !== 'noc-desk') {
       return res.status(403).json({ error: 'Missing CSRF header' });
     }
@@ -587,10 +590,17 @@ function reportDateBoundaries(from, to) {
 
 function activityReportForUser(user, { from, to, label } = {}) {
   const boundaries = reportDateBoundaries(from, to);
+  const dayOf = (value, iso) => (/^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) ? String(value) : String(iso).slice(0, 10));
+  const fromDay = dayOf(from, boundaries.start);
+  const toDay = dayOf(to, boundaries.end);
   const range = {
-    from: boundaries.start,
-    to: boundaries.end,
-    label: String(label || '').trim().slice(0, 160) || `${boundaries.start} → ${boundaries.end}`,
+    from: fromDay,
+    to: toDay,
+    start: boundaries.start,
+    end: boundaries.end,
+    fromIso: boundaries.start,
+    toIso: boundaries.end,
+    label: String(label || '').trim().slice(0, 160) || `${fromDay} to ${toDay}`,
   };
   const scope = ticketScopeClause(user, 't');
   const rows = db.prepare(
@@ -733,22 +743,27 @@ function activityReportHtml(report, { note = '' } = {}) {
   const s = report.summary;
   const cell = 'padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;vertical-align:top;';
   const headCell = 'padding:9px 10px;background:#0f2740;color:#e6f1fb;font-size:11px;text-transform:uppercase;letter-spacing:.03em;text-align:left;';
-  const cards = [
+  const cardValues = [
     ['Opened', s.opened], ['Open now', s.openNow], ['Pending close', s.pendingClose], ['Closed', s.closed],
     ['P1 Critical', s.bySeverity.P1], ['P2 Urgent', s.bySeverity.P2], ['P3 Warning', s.bySeverity.P3], ['P4 Event', s.bySeverity.P4],
     ['SLA met', s.slaMet], ['Breached', s.slaBreached], ['On track', s.slaOnTrack],
     ['SLA compliance', s.slaPct == null ? '–' : `${s.slaPct}%`],
     ['Total hours', `${s.hoursTotal}h`], ['Avg hours/ticket', `${s.avgHours}h`],
-  ].map(([label, value]) => `
-    <td style="padding:6px;">
-      <div style="border:1px solid #dbe4ee;border-radius:10px;padding:10px 12px;background:#f7fafd;min-width:96px;">
-        <div style="font-size:20px;font-weight:700;color:#0f2740;">${reportEsc(value)}</div>
-        <div style="font-size:11px;color:#5b7186;margin-top:2px;">${reportEsc(label)}</div>
+  ];
+  const cardCells = cardValues.map(([label, value]) => `
+    <td class="summary-cell" style="padding:6px;width:14.285%;vertical-align:top;">
+      <div class="summary-card" style="border:1px solid #dbe4ee;border-radius:10px;padding:10px 12px;background:#f7fafd;box-sizing:border-box;">
+        <div class="summary-value" style="font-size:20px;font-weight:700;color:#0f2740;">${reportEsc(value)}</div>
+        <div class="summary-label" style="font-size:11px;color:#5b7186;margin-top:2px;">${reportEsc(label)}</div>
       </div>
-    </td>`).join('');
+    </td>`);
+  const cardRows = Array.from({ length: Math.ceil(cardValues.length / 7) }, (_, rowIndex) => {
+    const start = rowIndex * 7;
+    return `<tr>${cardCells.slice(start, start + 7).join('')}</tr>`;
+  }).join('');
 
   const creatorChips = (s.byCreator || []).length ? `
-    <div style="background:#fff;border-left:1px solid #dbe4ee;border-right:1px solid #dbe4ee;padding:12px 18px 4px;">
+    <div class="creator-panel" style="background:#fff;border-left:1px solid #dbe4ee;border-right:1px solid #dbe4ee;padding:12px 18px 4px;">
       <div style="font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#5b7186;margin-bottom:7px;">Tickets created by operator</div>
       <div>${s.byCreator.map((c) => `
         <span style="display:inline-block;border:1px solid #dbe4ee;background:#f1f7fc;border-radius:999px;padding:5px 12px;margin:0 6px 6px 0;font-size:12px;color:#0f2740;">
@@ -762,32 +777,55 @@ function activityReportHtml(report, { note = '' } = {}) {
       : t.reportSla?.state === 'met' ? '#15803d'
       : t.reportSla?.state === 'on-track' ? '#0369a1' : '#5b7186';
     return `<tr>
-      <td style="${cell}white-space:nowrap;"><strong>${reportEsc(t.number)}</strong><br><span style="color:#7a8ca0;font-size:11px;">${reportEsc((t.createdAt || '').replace('T', ' ').slice(0, 16))}</span></td>
-      <td style="${cell}white-space:nowrap;">${reportEsc(t.createdByName || 'Unknown')}</td>
-      <td style="${cell}"><strong>${reportEsc(t.title)}</strong><br><span style="color:#5b7186;font-size:11px;">${reportEsc(t.system || '')}${t.category ? ` · ${reportEsc(t.category)}` : ''}</span></td>
-      <td style="${cell}white-space:nowrap;">${reportEsc(t.severity)} ${reportEsc(SEVERITY_LABELS[t.severity] || '')}</td>
-      <td style="${cell}">${reportEsc(t.dataCentreName || '–')}</td>
-      <td style="${cell}white-space:nowrap;">${reportEsc(t.status)}</td>
-      <td style="${cell}">${reportEsc(reportAssigneeText(t))}</td>
-      <td style="${cell}text-align:right;white-space:nowrap;">${reportEsc(t.hoursOpen)}h</td>
-      <td style="${cell}white-space:nowrap;color:${slaColor};font-weight:600;">${reportSlaText(t)}</td>
+      <td class="ticket-cell" style="${cell}white-space:nowrap;"><span class="mobile-label">Ticket / Opened</span><strong>${reportEsc(t.number)}</strong><br><span style="color:#7a8ca0;font-size:11px;">${reportEsc((t.createdAt || '').replace('T', ' ').slice(0, 16))}</span></td>
+      <td class="ticket-cell" style="${cell}white-space:nowrap;"><span class="mobile-label">Created by</span>${reportEsc(t.createdByName || 'Unknown')}</td>
+      <td class="ticket-cell" style="${cell}"><span class="mobile-label">Alert / System</span><strong>${reportEsc(t.title)}</strong><br><span style="color:#5b7186;font-size:11px;">${reportEsc(t.system || '')}${t.category ? ` · ${reportEsc(t.category)}` : ''}</span></td>
+      <td class="ticket-cell" style="${cell}white-space:nowrap;"><span class="mobile-label">Severity</span>${reportEsc(t.severity)} ${reportEsc(SEVERITY_LABELS[t.severity] || '')}</td>
+      <td class="ticket-cell" style="${cell}"><span class="mobile-label">Data centre</span>${reportEsc(t.dataCentreName || '–')}</td>
+      <td class="ticket-cell" style="${cell}white-space:nowrap;"><span class="mobile-label">Status</span>${reportEsc(t.status)}</td>
+      <td class="ticket-cell" style="${cell}"><span class="mobile-label">Assigned</span>${reportEsc(reportAssigneeText(t))}</td>
+      <td class="ticket-cell" style="${cell}text-align:right;white-space:nowrap;"><span class="mobile-label">Hours</span>${reportEsc(t.hoursOpen)}h</td>
+      <td class="ticket-cell" style="${cell}white-space:nowrap;color:${slaColor};font-weight:600;"><span class="mobile-label">SLA</span>${reportSlaText(t)}</td>
     </tr>`;
   }).join('') : `<tr><td colspan="9" style="${cell}text-align:center;color:#5b7186;padding:24px;">No tickets opened in this period.</td></tr>`;
 
-  return `<!doctype html><html><body style="margin:0;background:#eef3f8;font-family:Segoe UI,Arial,sans-serif;color:#16283a;">
-  <div style="max-width:1180px;margin:0 auto;padding:24px;">
-    <div style="background:#0f2740;color:#fff;border-radius:14px 14px 0 0;padding:20px 24px;">
+  return `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+    .mobile-label{display:none;mso-hide:all}
+    @media only screen and (max-width:600px){
+      .report-shell{width:100%!important;max-width:100%!important;padding:8px!important}
+      .report-header{padding:16px!important;border-radius:10px 10px 0 0!important}
+      .report-header h1{font-size:18px!important}
+      .report-range{font-size:14px!important;overflow-wrap:anywhere!important}
+      .summary-panel{padding:10px!important}
+      .summary-cards,.summary-cards tbody{display:block!important;width:100%!important}
+      .summary-cards tr{display:block!important;width:100%!important}
+      .summary-cards td.summary-cell{display:inline-block!important;width:50%!important;max-width:50%!important;padding:4px!important;vertical-align:top!important}
+      .summary-card{min-width:0!important;padding:8px!important}
+      .summary-value{font-size:18px!important;line-height:1.2!important}
+      .summary-label{font-size:10px!important}
+      .creator-panel{padding:10px!important}
+      .ticket-table,.ticket-table tbody{display:block!important;width:100%!important}
+      .ticket-table thead{display:none!important}
+      .ticket-table tr{display:block!important;width:100%!important;margin:0 0 10px!important;border:1px solid #dbe4ee!important;border-radius:10px!important;overflow:hidden!important;background:#fff!important}
+      .ticket-table td{display:block!important;width:100%!important}
+      .ticket-table td.ticket-cell{padding:7px 10px!important;text-align:left!important;white-space:normal!important;overflow-wrap:anywhere!important}
+      .ticket-table .mobile-label{display:block!important;margin-bottom:2px!important;color:#5b7186!important;font-size:10px!important;font-weight:700!important;letter-spacing:.03em!important;text-transform:uppercase!important}
+      .report-footer{font-size:10px!important;line-height:1.4!important}
+    }
+  </style></head><body style="margin:0;background:#eef3f8;font-family:Segoe UI,Arial,sans-serif;color:#16283a;">
+  <div class="report-shell" style="width:100%;max-width:1180px;margin:0 auto;padding:24px;box-sizing:border-box;">
+    <div class="report-header" style="background:#0f2740;color:#fff;border-radius:14px 14px 0 0;padding:20px 24px;">
       <h1 style="margin:0;font-size:20px;">NOC Shift Activity Report</h1>
-      <p style="margin:9px 0 0;color:#ffffff;font-size:15.5px;font-weight:800;line-height:1.35;">🕒 ${reportEsc(report.range.label || `${report.range.from} → ${report.range.to}`)}</p>
+      <p class="report-range" style="margin:9px 0 0;color:#ffffff;font-size:15.5px;font-weight:800;line-height:1.35;">🕒 ${reportEsc(report.range.label || `${report.range.from} → ${report.range.to}`)}</p>
       <p style="margin:5px 0 0;color:#cfe2f5;font-size:12px;font-weight:600;">Generated ${reportEsc((report.generatedAt || '').replace('T', ' ').slice(0, 16))}${report.generatedByName ? ` by ${reportEsc(report.generatedByName)}` : ''}</p>
     </div>
-    <div style="background:#fff;padding:16px 18px;border:1px solid #dbe4ee;border-top:none;">
-      <table style="border-collapse:collapse;width:100%;"><tr>${cards}</tr></table>
+    <div class="summary-panel" style="background:#fff;padding:16px 18px;border:1px solid #dbe4ee;border-top:none;">
+      <table class="summary-cards" style="border-collapse:collapse;table-layout:fixed;width:100%;"><tbody>${cardRows}</tbody></table>
       ${note && note.trim() ? `<p style="background:#f1f7fc;border-left:3px solid #0ea5e9;padding:10px 12px;font-size:13px;margin:12px 0 4px;">${reportEsc(note.trim())}</p>` : ''}
     </div>
     ${creatorChips}
-    <div style="background:#fff;border:1px solid #dbe4ee;border-top:none;border-radius:0 0 14px 14px;overflow:hidden;">
-      <table style="border-collapse:collapse;width:100%;">
+    <div class="ticket-table-wrap" style="background:#fff;border:1px solid #dbe4ee;border-top:none;border-radius:0 0 14px 14px;overflow:hidden;">
+      <table class="ticket-table" style="border-collapse:collapse;width:100%;">
         <thead><tr>
           <th style="${headCell}">Ticket / Opened</th><th style="${headCell}">Created by</th><th style="${headCell}">Alert / System</th><th style="${headCell}">Severity</th>
           <th style="${headCell}">Data centre</th><th style="${headCell}">Status</th><th style="${headCell}">Assigned</th>
@@ -796,7 +834,7 @@ function activityReportHtml(report, { note = '' } = {}) {
         <tbody>${rows}</tbody>
       </table>
     </div>
-    <p style="color:#7a8ca0;font-size:11px;margin-top:14px;">Hours = time from ticket creation to resolution/closure (or current time for open tickets). SLA uses the configured resolve target.</p>
+    <p class="report-footer" style="color:#7a8ca0;font-size:11px;margin-top:14px;">Hours = time from ticket creation to resolution/closure (or current time for open tickets). SLA uses the configured resolve target.</p>
   </div></body></html>`;
 }
 
@@ -818,6 +856,7 @@ function mePayload(user) {
       isManagement: user.role === 'management',
       hasNoTicketAccess: user.role === 'customer' || user.role === 'client',
       canCreateTickets: user.role === 'noc_operator' || isAdmin(user),
+      canGenerateReports: user.role === 'noc_operator' || user.role === 'technician' || isAdmin(user),
       canModifyTickets: user.role === 'noc_operator' || isAdmin(user) || user.role === 'technician',
       canComment: user.role === 'management' || user.role === 'noc_operator' || isAdmin(user),
       canManageUsers: isAdmin(user),
@@ -1555,6 +1594,21 @@ app.delete('/api/data-centres/:id', requireAuth, requireRole(ADMIN_ROLES), (req,
   audit(actorRef(req.user), 'data_centre.delete', 'data_centre', dc.id, { name: dc.name }, clientIp(req));
   res.json({ ok: true });
 });
+
+/* ============================================================
+   Technician hourly inspection checklist (separate module)
+   ============================================================ */
+
+app.use('/api/inspections', require('./inspection'));
+app.use('/api/daily-shift-reports', require('./shiftReport'));
+const whatsappReportsRouter = require('./whatsappReports');
+whatsappReportsRouter.setActivityReportBuilder((user, opts) => activityReportForUser(user, opts));
+app.use('/api/whatsapp', whatsappReportsRouter);
+reportShareRouter.setReportBuilders({
+  activity: (user, opts) => activityReportForUser(user, opts),
+  sla: (user) => slaPerformanceForUser(user),
+});
+app.use(reportShareRouter);
 
 /* ============================================================
    tickets
@@ -2974,7 +3028,9 @@ app.get('/api/sla-performance', requireAuth, (req, res) => {
 
 /* ---------- Activity reports ---------- */
 
-app.get('/api/reports/activity', requireAuth, (req, res) => {
+const reportRoles = requireRole('noc_operator', 'technician', ...ADMIN_ROLES);
+
+app.get('/api/reports/activity', requireAuth, reportRoles, (req, res) => {
   try {
     res.json(activityReportForUser(req.user, {
       from: req.query.from,
@@ -2986,7 +3042,7 @@ app.get('/api/reports/activity', requireAuth, (req, res) => {
   }
 });
 
-app.get('/api/reports/recipients', requireAuth, (req, res) => {
+app.get('/api/reports/recipients', requireAuth, reportRoles, (req, res) => {
   const rows = db.prepare(
     `SELECT id, name, email, role FROM users
      WHERE active = 1 AND email IS NOT NULL AND TRIM(email) != ''
@@ -2996,7 +3052,7 @@ app.get('/api/reports/recipients', requireAuth, (req, res) => {
   res.json({ items: rows });
 });
 
-app.post('/api/reports/activity/email', requireAuth, asyncH(async (req, res) => {
+app.post('/api/reports/activity/email', requireAuth, reportRoles, asyncH(async (req, res) => {
   const body = req.body || {};
   const report = activityReportForUser(req.user, { from: body.from, to: body.to, label: body.label });
 
@@ -3028,24 +3084,38 @@ app.post('/api/reports/activity/email', requireAuth, asyncH(async (req, res) => 
   const html = activityReportHtml(report, { note });
   const text = activityReportText(report, { note });
 
-  const result = await delivery.sendEmail(recipients.join(', '), subject, text, { html });
-  audit(
-    actorRef(req.user),
-    'report.activity_email',
-    'report',
-    null,
-    {
-      from: report.range.from,
-      to: report.range.to,
-      tickets: report.summary.opened,
-      recipients,
-      ok: Boolean(result.ok),
-      error: result.error || null,
-    },
-    clientIp(req)
-  );
-  if (!result.ok) return res.status(502).json({ error: result.error || 'Email could not be sent' });
-  res.json({ ok: true, recipients, tickets: report.summary.opened });
+  const auditActor = actorRef(req.user);
+  const auditIp = clientIp(req);
+  const auditBase = {
+    from: report.range.from,
+    to: report.range.to,
+    tickets: report.summary.opened,
+    recipients,
+  };
+
+  // Respond immediately: the SMTP handshake/send runs in the background so the
+  // operator does not wait on Gmail. The final outcome is recorded in audit log.
+  res.json({ ok: true, queued: true, recipients, tickets: report.summary.opened });
+
+  delivery.sendEmail(recipients.join(', '), subject, text, { html })
+    .then((result) => {
+      audit(
+        auditActor,
+        'report.activity_email',
+        'report',
+        null,
+        { ...auditBase, ok: Boolean(result.ok), error: result.error || null },
+        auditIp
+      );
+      if (!result.ok) console.error('[report-email]', result.error);
+    })
+    .catch((err) => {
+      const message = err && err.message ? err.message : String(err);
+      console.error('[report-email] background send failed:', message);
+      try {
+        audit(auditActor, 'report.activity_email', 'report', null, { ...auditBase, ok: false, error: message }, auditIp);
+      } catch (_) { /* audit is best-effort */ }
+    });
 }));
 
 app.put('/api/settings/sla', requireAuth, requireRole(ADMIN_ROLES), (req, res) => {

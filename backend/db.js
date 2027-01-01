@@ -405,6 +405,107 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_push_devices_user ON push_devices(user_id);
   CREATE INDEX IF NOT EXISTS idx_audit_created    ON audit_log(created_at);
   CREATE INDEX IF NOT EXISTS idx_sessions_user    ON sessions(user_id);
+
+  -- Technician-only hourly data centre inspection checklist (07:00 -> 06:00)
+  CREATE TABLE IF NOT EXISTS inspection_reports (
+    id                TEXT PRIMARY KEY,
+    site_name         TEXT NOT NULL,
+    site_code         TEXT NOT NULL DEFAULT '',
+    inspection_date   TEXT NOT NULL,
+    shift             TEXT NOT NULL,
+    technician_names  TEXT NOT NULL DEFAULT '',
+    supervisor_email  TEXT NOT NULL DEFAULT '',
+    created_by        TEXT NOT NULL,
+    created_by_name   TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'draft',
+    hours_completed   INTEGER NOT NULL DEFAULT 0,
+    failure_count     INTEGER NOT NULL DEFAULT 0,
+    pdf_stored_name   TEXT,
+    email_status      TEXT NOT NULL DEFAULT 'pending',
+    email_error       TEXT,
+    email_sent_at     TEXT,
+    submitted_at      TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    UNIQUE(site_name, inspection_date, shift, created_by)
+  );
+
+  CREATE TABLE IF NOT EXISTS inspection_hour_results (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_id     TEXT NOT NULL REFERENCES inspection_reports(id) ON DELETE CASCADE,
+    hour_index    INTEGER NOT NULL,
+    hour_label    TEXT NOT NULL,
+    results_json  TEXT NOT NULL DEFAULT '{}',
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    saved_by      TEXT,
+    saved_by_name TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    UNIQUE(report_id, hour_index)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_inspection_reports_creator ON inspection_reports(created_by, inspection_date);
+  CREATE INDEX IF NOT EXISTS idx_inspection_hours_report   ON inspection_hour_results(report_id);
+
+  -- Technician-only Daily Shift Report (equipment / operations log)
+  CREATE TABLE IF NOT EXISTS daily_shift_reports (
+    id                TEXT PRIMARY KEY,
+    technician_id     TEXT NOT NULL,
+    technician_name   TEXT NOT NULL DEFAULT '',
+    data_centre_id    TEXT,
+    data_centre_name  TEXT NOT NULL DEFAULT '',
+    report_date       TEXT NOT NULL,
+    shift             TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'draft',
+    data_json         TEXT NOT NULL DEFAULT '{}',
+    fault_count       INTEGER NOT NULL DEFAULT 0,
+    alarm_count       INTEGER NOT NULL DEFAULT 0,
+    pdf_stored_name   TEXT,
+    submitted_at      TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    UNIQUE(technician_id, report_date, shift)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_daily_shift_tech   ON daily_shift_reports(technician_id, report_date);
+  CREATE INDEX IF NOT EXISTS idx_daily_shift_filter ON daily_shift_reports(report_date, shift, status);
+
+  -- WhatsApp report delivery: saved recipient numbers and per-message history/status
+  CREATE TABLE IF NOT EXISTS whatsapp_recipients (
+    id              TEXT PRIMARY KEY,
+    phone           TEXT NOT NULL UNIQUE,
+    name            TEXT NOT NULL DEFAULT '',
+    created_by      TEXT,
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS whatsapp_messages (
+    id               TEXT PRIMARY KEY,
+    report_type      TEXT NOT NULL,
+    report_id        TEXT,
+    report_label     TEXT NOT NULL DEFAULT '',
+    recipient_phone  TEXT NOT NULL,
+    recipient_name   TEXT NOT NULL DEFAULT '',
+    sender_number    TEXT NOT NULL DEFAULT '',
+    message_text     TEXT NOT NULL DEFAULT '',
+    pdf_file_name    TEXT NOT NULL DEFAULT '',
+    wa_message_id    TEXT,
+    status           TEXT NOT NULL DEFAULT 'queued',
+    error            TEXT,
+    sent_by          TEXT,
+    sent_by_name     TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    sent_at          TEXT,
+    delivered_at     TEXT,
+    read_at          TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_wa_messages_phone ON whatsapp_messages(recipient_phone, created_at);
+  CREATE INDEX IF NOT EXISTS idx_wa_messages_status ON whatsapp_messages(status);
+  CREATE INDEX IF NOT EXISTS idx_wa_messages_wamid ON whatsapp_messages(wa_message_id);
 `);
 
 /* ---------- migrations (idempotent, additive) ---------- */
@@ -508,6 +609,34 @@ function migrateRolesAndAvailability() {
 }
 
 migrateRolesAndAvailability();
+
+// Shared WhatsApp report links: expiring unguessable read-only tokens + saved WA number.
+function migrateReportSharing() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS report_shares (
+      token            TEXT PRIMARY KEY,
+      report_type      TEXT NOT NULL,
+      report_id        TEXT,
+      reference        TEXT NOT NULL DEFAULT '',
+      title            TEXT NOT NULL DEFAULT '',
+      report_date      TEXT NOT NULL DEFAULT '',
+      whatsapp_number  TEXT NOT NULL DEFAULT '',
+      view_json        TEXT NOT NULL DEFAULT '{}',
+      created_by       TEXT,
+      created_by_name  TEXT NOT NULL DEFAULT '',
+      created_at       TEXT NOT NULL,
+      expires_at       TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_report_shares_report ON report_shares(report_type, report_id);
+  `);
+  const addColumnIfMissing = (table, column, ddl) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  addColumnIfMissing('daily_shift_reports', 'whatsapp_number', "whatsapp_number TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing('inspection_reports', 'whatsapp_number', "whatsapp_number TEXT NOT NULL DEFAULT ''");
+}
+migrateReportSharing();
 
 // v3.2 - ticket lifecycle states (Open / Pending close / Pending reminder / Closed)
 // plus the pending-reminder time. Existing states are mapped forward; timestamps

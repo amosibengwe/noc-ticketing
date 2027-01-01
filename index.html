@@ -132,7 +132,9 @@
               <p class="view-sub" id="dashSub"></p>
             </div>
             <div class="view-actions" id="dashActions">
-              <button class="btn primary js-open-report" type="button">📊 Generate report</button>
+              <button class="btn primary js-open-report" type="button">📊 Shift report</button>
+              <button class="btn primary hidden" id="btnOpenDailyShift" type="button">📝 Daily Shift Report</button>
+              <button class="btn primary hidden" id="btnOpenInspection" type="button">📋 Hourly Inspection Checklist</button>
             </div>
           </div>
           <div id="dashContent"></div>
@@ -145,7 +147,10 @@
               <h1>SLA Performance</h1>
               <p class="view-sub">Resolution performance for tickets you are authorized to view.</p>
             </div>
-            <div class="view-actions"><button class="btn ghost" id="btnSlaDashboard" type="button">← Dashboard</button></div>
+            <div class="view-actions">
+              <button class="btn wa-btn" id="btnSlaWa" type="button">Share on WhatsApp</button>
+              <button class="btn ghost" id="btnSlaDashboard" type="button">← Dashboard</button>
+            </div>
           </div>
           <div id="slaPerformanceSummary" class="dash-card"></div>
           <div class="table-card" style="margin-top:16px">
@@ -623,9 +628,12 @@
             <article class="settings-card theme-settings-card">
               <div class="settings-head">
                 <h2>Theme</h2>
-                <span class="settings-hint">Choose the appearance for this browser. The top-bar toggle stays in sync.</span>
+                <span class="settings-hint">Match your device appearance automatically, or choose Light or Dark. The top-bar toggle stays in sync.</span>
               </div>
               <div id="themeOptions" class="theme-options" role="group" aria-label="Choose theme">
+                <button class="theme-choice" type="button" data-theme-choice="system" aria-pressed="false">
+                  <span class="theme-preview theme-preview-system" aria-hidden="true"></span><span>System</span><small class="theme-current"></small>
+                </button>
                 <button class="theme-choice" type="button" data-theme-choice="dark" aria-pressed="false">
                   <span class="theme-preview theme-preview-dark" aria-hidden="true"></span><span>Dark</span><small class="theme-current"></small>
                 </button>
@@ -871,6 +879,7 @@
         </label>
         <button class="btn primary" id="btnGenerateReport" type="button">Fetch report</button>
         <button class="btn ghost" id="btnPrintReport" type="button" disabled>Print / PDF</button>
+        <button class="btn wa-btn hidden" id="btnActivityShareView" type="button" disabled>Share on WhatsApp</button>
       </div>
       <p class="report-shift-hint" id="reportShiftHint"></p>
 
@@ -903,18 +912,330 @@
       </div>
 
       <div class="report-email">
-        <h3>Send to supervisor / management</h3>
-        <div id="reportRecipients" class="report-recipients"><span class="muted">Loading recipients…</span></div>
-        <label class="field">Additional email addresses (comma separated)
-          <input type="text" id="reportExtraEmails" placeholder="pm@globotech.africa, director@example.com" />
-        </label>
-        <label class="field">Note (optional)
-          <textarea id="reportNote" rows="2" placeholder="Short note to include in the email"></textarea>
+        <h3>Send report by Email &amp; WhatsApp</h3>
+        <div class="report-send-grid">
+          <div class="report-send-col">
+            <span class="wa-label">Email recipients</span>
+            <div id="reportRecipients" class="report-recipients"><span class="muted">Loading recipients…</span></div>
+            <label class="field">Additional email addresses (comma separated)
+              <input type="text" id="reportExtraEmails" placeholder="pm@globotech.africa, director@example.com" />
+            </label>
+          </div>
+          <div class="report-send-col">
+            <span class="wa-label">WhatsApp number (for Share on WhatsApp)</span>
+            <label class="field">Recipient WhatsApp number
+              <input type="tel" id="reportWaNumber" inputmode="tel" autocomplete="tel" placeholder="0712 345 678 or +255712345678" />
+            </label>
+            <small class="muted">Leading 0 is converted to Tanzania +255. You can change it in the share step.</small>
+          </div>
+        </div>
+        <label class="field">Message / note (included in the email and the WhatsApp message)
+          <textarea id="reportNote" rows="2" placeholder="Short message to send with the report"></textarea>
         </label>
         <div class="report-email-actions">
-          <button class="btn primary" id="btnSendReportEmail" type="button" disabled>Email report</button>
+          <button class="btn wa-btn" id="btnReportWaShare" type="button" disabled>💬 Share on WhatsApp</button>
+          <button class="btn primary" id="btnSendReportAll" type="button" disabled>📧 Send report (Email)</button>
           <span id="reportEmailStatus" class="small-note" role="status"></span>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Technician Hourly Inspection Checklist modal -->
+  <div class="modal-backdrop hidden" id="modalInspection" role="dialog" aria-modal="true" aria-labelledby="inspTitle">
+    <div class="modal modal-xl insp-modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="inspTitle">📋 Hourly Data Centre Inspection Checklist</h2>
+          <p class="modal-sub">Technician hourly checks · 07:00 → 06:00 next day · 13 activities per hour · NOT OK requires a remark.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalInspection" aria-label="Close">×</button>
+      </div>
+
+      <div class="insp-header-form">
+        <label class="field">Site name <span class="req">*</span>
+          <input id="inspSiteName" list="inspSiteList" placeholder="e.g. Primary Data Centre" autocomplete="off" />
+        </label>
+        <datalist id="inspSiteList"></datalist>
+        <label class="field">Site ID / code
+          <input id="inspSiteCode" list="inspSiteCodeList" placeholder="e.g. PDC-01" autocomplete="off" />
+        </label>
+        <datalist id="inspSiteCodeList"></datalist>
+        <label class="field">Inspection date <span class="req">*</span>
+          <input type="date" id="inspDate" />
+        </label>
+        <label class="field">Shift <span class="req">*</span>
+          <select id="inspShift">
+            <option>Morning</option>
+            <option>Evening</option>
+            <option>Night</option>
+          </select>
+        </label>
+        <label class="field">Technician name(s) <span class="req">*</span>
+          <input id="inspTechs" placeholder="Names of technicians on shift" autocomplete="off" />
+        </label>
+        <label class="field">Supervisor email <span class="req">*</span>
+          <input id="inspSupervisorEmail" list="inspSupervisorList" type="email" placeholder="supervisor@example.com" autocomplete="off" />
+        </label>
+        <label class="field">WhatsApp recipient (optional)
+          <input id="inspWhatsappNumber" type="tel" inputmode="tel" autocomplete="tel" placeholder="0712 345 678 or +255712345678" />
+        </label>
+        <datalist id="inspSupervisorList"></datalist>
+        <div class="insp-start-row">
+          <button class="btn primary" id="btnInspStart" type="button">Start / Continue checklist</button>
+          <button class="btn ghost" id="btnInspHistory" type="button">History &amp; downloads</button>
+        </div>
+      </div>
+
+      <div id="inspWorkspace" class="hidden">
+        <div class="insp-progress-row">
+          <div class="insp-progress"><div class="insp-progress-bar" id="inspProgressBar"></div></div>
+          <span id="inspProgressText" class="insp-progress-text">0/24 hours saved</span>
+          <span id="inspFailurePill" class="insp-failure-pill hidden"></span>
+        </div>
+
+        <div class="insp-hours" id="inspHours" role="tablist" aria-label="Inspection hour"></div>
+
+        <div class="insp-hour-head">
+          <h3 id="inspCurrentHourTitle">Hour 07:00</h3>
+          <span class="muted">Select OK or NOT OK for all 13 activities; a remark is required for NOT OK.</span>
+        </div>
+        <div class="insp-activities" id="inspActivities"></div>
+
+        <div class="insp-actions">
+          <button class="btn ghost" id="btnInspSave" type="button">💾 Save hour</button>
+          <button class="btn primary" id="btnInspSaveNext" type="button">Save &amp; next hour →</button>
+          <span class="insp-save-status" id="inspSaveStatus" role="status" aria-live="polite"></span>
+          <span style="flex:1"></span>
+          <a class="btn ghost hidden" id="btnInspDownload" href="#" target="_blank" rel="noopener">⬇ Download PDF</a>
+          <button class="btn primary" id="btnInspGenerate" type="button" disabled>Generate report &amp; email PDF</button>
+          <button class="btn wa-btn hidden" id="btnInspShare" type="button">Share on WhatsApp</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Inspection history modal -->
+  <div class="modal-backdrop hidden" id="modalInspectionHistory" role="dialog" aria-modal="true" aria-labelledby="inspHistTitle">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2 id="inspHistTitle">Inspection history</h2>
+          <p class="modal-sub">Previously saved hourly checklists. Download the PDF or resume an unfinished report.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalInspectionHistory" aria-label="Close">×</button>
+      </div>
+      <div class="table-card">
+        <div class="table-scroll">
+          <table class="ticket-table">
+            <thead>
+              <tr>
+                <th>Date</th><th>Shift</th><th>Site</th><th>Technician(s)</th>
+                <th class="center">Hours</th><th>Failures</th><th>Email</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="inspHistoryRows">
+              <tr><td colspan="8" class="muted" style="padding:18px;text-align:center;">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close="modalInspectionHistory">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Technician Daily Shift Report form -->
+  <div class="modal-backdrop hidden" id="modalDailyShift" role="dialog" aria-modal="true" aria-labelledby="dsTitle">
+    <div class="modal modal-xl ds-modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="dsTitle">📝 Daily Shift Report</h2>
+          <p class="modal-sub">Generator, power, cooling, fire and fuel log for the shift. Drafts are saved automatically to this device session.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalDailyShift" aria-label="Close">×</button>
+      </div>
+
+      <div class="ds-meta" id="dsMeta"></div>
+
+      <div class="ds-form-scroll">
+        <div id="dsForm" class="ds-form"></div>
+      </div>
+
+      <div class="modal-foot ds-foot">
+        <button class="btn ghost" id="btnDsHistory" type="button">History</button>
+        <span style="flex:1"></span>
+        <button class="btn ghost" id="btnDsDraft" type="button">💾 Save Draft</button>
+        <button class="btn primary" id="btnDsSubmit" type="button">✅ Submit Report</button>
+        <label class="field ds-share-number-field">WhatsApp number (optional)
+          <input type="tel" id="dsShareNumber" inputmode="tel" autocomplete="tel" placeholder="0712 345 678 or +255712345678" />
+        </label>
+        <button class="btn wa-btn hidden" id="btnDsShareCurrent" type="button">Share on WhatsApp</button>
+        <button class="btn ghost" type="button" data-close="modalDailyShift">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Daily Shift Report history -->
+  <div class="modal-backdrop hidden" id="modalDsHistory" role="dialog" aria-modal="true" aria-labelledby="dsHistTitle">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2 id="dsHistTitle">Daily Shift Report history</h2>
+          <p class="modal-sub">Filter by date and shift, view a submitted report or download its PDF.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalDsHistory" aria-label="Close">×</button>
+      </div>
+      <div class="ds-hist-filters">
+        <label class="field">Date<input type="date" id="dsHistDate" /></label>
+        <label class="field">Shift
+          <select id="dsHistShift">
+            <option value="">All shifts</option>
+            <option>Day</option>
+            <option>Night</option>
+          </select>
+        </label>
+        <button class="btn primary" id="btnDsHistFilter" type="button">Filter</button>
+        <button class="btn ghost" id="btnDsHistClear" type="button">Clear</button>
+      </div>
+      <div class="table-card">
+        <div class="table-scroll">
+          <table class="ticket-table">
+            <thead>
+              <tr><th>Date</th><th>Shift</th><th>Technician</th><th>Data centre</th><th>Status</th><th>Faults</th><th>Submitted</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="dsHistoryRows">
+              <tr><td colspan="8" class="muted" style="padding:18px;text-align:center;">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close="modalDsHistory">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Daily Shift Report read-only view -->
+  <div class="modal-backdrop hidden" id="modalDsView" role="dialog" aria-modal="true" aria-labelledby="dsViewTitle">
+    <div class="modal modal-xl">
+      <div class="modal-head">
+        <div>
+          <h2 id="dsViewTitle">Daily Shift Report</h2>
+          <p class="modal-sub" id="dsViewSub"></p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalDsView" aria-label="Close">×</button>
+      </div>
+      <div class="ds-form-scroll">
+        <div id="dsViewBody" class="ds-view"></div>
+      </div>
+      <div class="modal-foot">
+        <a class="btn primary" id="dsViewPdf" href="#" target="_blank" rel="noopener">⬇ Download PDF</a>
+        <button class="btn wa-btn" id="dsViewWhatsApp" type="button">Share on WhatsApp</button>
+        <button class="btn ghost" type="button" data-close="modalDsView">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- WhatsApp report delivery modal -->
+  <div class="modal-backdrop hidden" id="modalWhatsApp" role="dialog" aria-modal="true" aria-labelledby="waTitle">
+    <div class="modal modal-xl wa-modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="waTitle">💬 Send report via WhatsApp</h2>
+          <p class="modal-sub">Attach the generated PDF report and send it to one or more WhatsApp numbers. Delivery and read status are saved in history.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalWhatsApp" aria-label="Close">×</button>
+      </div>
+
+      <div class="wa-config-banner" id="waConfigBanner"></div>
+
+      <div class="wa-grid">
+        <div class="wa-compose">
+          <label class="field">Report type
+            <select id="waReportType">
+              <option value="activity">NOC Shift Activity Report</option>
+              <option value="daily_shift">Daily Shift Report (Technician)</option>
+              <option value="inspection">Hourly Inspection Checklist</option>
+            </select>
+          </label>
+          <label class="field">Report (PDF)
+            <select id="waReportId"><option value="latest">Latest generated report</option></select>
+          </label>
+          <button class="btn wa-btn" id="btnWaShareSelected" type="button">Share this report link on WhatsApp</button>
+
+          <div class="field">
+            <span class="wa-label">Recipients</span>
+            <div class="wa-recipients" id="waRecipientList"><span class="muted">Loading…</span></div>
+          </div>
+
+          <label class="field">Add other number(s) (comma separated, with country code)
+            <input id="waExtraNumbers" type="text" placeholder="e.g. +2557XXXXXXXX" />
+          </label>
+          <label class="wa-check hidden" id="waSaveWrap"><input type="checkbox" id="waSaveNumbers" checked /> Save new numbers to the recipient list</label>
+
+          <div class="wa-admin hidden" id="waAdminBox">
+            <span class="wa-label">Manage saved numbers (Administrator)</span>
+            <div class="wa-add-row">
+              <input id="waRcpName" type="text" placeholder="Name (optional)" />
+              <input id="waRcpPhone" type="text" placeholder="+255…" />
+              <button class="btn ghost" id="btnWaAddRcp" type="button">Add</button>
+            </div>
+          </div>
+
+          <label class="field">Message (sent with the PDF)
+            <textarea id="waMessage" rows="4"></textarea>
+          </label>
+
+          <div class="wa-send-row">
+            <button class="btn wa-btn" id="btnWaSend" type="button">📤 Send PDF via WhatsApp</button>
+            <span class="wa-send-status" id="waSendStatus" role="status" aria-live="polite"></span>
+          </div>
+          <div class="wa-results" id="waSendResults"></div>
+        </div>
+
+        <div class="wa-history">
+          <div class="wa-history-head">
+            <h3>Sending history</h3>
+            <button class="btn ghost small" id="btnWaRefresh" type="button">Refresh</button>
+          </div>
+          <div class="table-scroll wa-history-scroll">
+            <table class="ticket-table">
+              <thead><tr><th>When</th><th>Report</th><th>To</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="waHistoryRows"><tr><td colspan="4" class="muted" style="padding:14px;text-align:center;">Loading…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reusable Share on WhatsApp modal (wa.me click-to-chat) -->
+  <div class="modal-backdrop hidden" id="modalWaShare" role="dialog" aria-modal="true" aria-labelledby="waShareTitle">
+    <div class="modal wa-share-modal">
+      <div class="modal-head">
+        <div>
+          <h2 id="waShareTitle">💬 Share on WhatsApp</h2>
+          <p class="modal-sub">We’ll create a secure read-only report link, then open WhatsApp with the message ready to send.</p>
+        </div>
+        <button class="icon-btn" type="button" data-close="modalWaShare" aria-label="Close">×</button>
+      </div>
+      <div class="wa-share-body">
+        <div class="wa-share-ref" id="waShareRef"></div>
+        <label class="field">WhatsApp number (optional)
+          <input id="waShareNumber" type="tel" inputmode="tel" autocomplete="off" placeholder="0712 345 678 · +255712345678 · 255712345678" />
+          <small class="muted">Leave blank to choose a recipient in WhatsApp.</small>
+          <small class="wa-share-error" id="waShareError"></small>
+        </label>
+        <label class="field">Message preview
+          <textarea id="waShareMessage" rows="7" readonly></textarea>
+        </label>
+        <a class="btn wa-btn wa-share-open hidden" id="waShareFallback" target="_blank" rel="noopener">Open WhatsApp ↗</a>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" type="button" data-close="modalWaShare">Cancel</button>
+        <button class="btn wa-btn" id="btnWaShareConfirm" type="button">Continue to WhatsApp</button>
       </div>
     </div>
   </div>

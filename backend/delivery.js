@@ -17,47 +17,67 @@ function isWhatsappNumber(value) {
   return typeof value === 'string' && /^\+\d{7,15}$/.test(value.trim());
 }
 
-async function sendEmail(recipient, subject, text, options = {}) {
+// Reuse one pooled SMTP transport so every email does not pay the full
+// TCP + STARTTLS + Gmail AUTH handshake. The pool keeps warm connections and
+// opens up to maxConnections in parallel for multi-recipient ticket delivery.
+let smtpTransport = null;
+
+function smtpSettings() {
   const host = process.env.SMTP_HOST || 'smtp.gmail.com';
   const port = Number(process.env.SMTP_PORT || 587);
   const user = process.env.SMTP_USER;
   const pass = process.env.SMTP_PASS;
   const from = process.env.SMTP_FROM || user;
   const secureSetting = process.env.SMTP_SECURE;
+  return { host, port, user, pass, from, secureSetting };
+}
 
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+function getSmtpTransport(cfg) {
+  if (smtpTransport) return smtpTransport;
+  smtpTransport = nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secureSetting ? cfg.secureSetting.toLowerCase() === 'true' : cfg.port === 465,
+    auth: { user: cfg.user, pass: cfg.pass },
+    pool: true,
+    maxConnections: 3,
+    maxMessages: 200,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
+  });
+  // A pooled connection can go stale after an idle period; let nodemailer recycle it.
+  smtpTransport.on('error', (err) => {
+    console.error('[smtp] transport error:', err && err.message ? err.message : err);
+  });
+  return smtpTransport;
+}
+
+async function sendEmail(recipient, subject, text, options = {}) {
+  const cfg = smtpSettings();
+
+  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) {
     return { ok: false, error: 'SMTP_PORT must be a valid port number' };
   }
-  if (secureSetting && !['true', 'false'].includes(secureSetting.toLowerCase())) {
+  if (cfg.secureSetting && !['true', 'false'].includes(cfg.secureSetting.toLowerCase())) {
     return { ok: false, error: 'SMTP_SECURE must be true or false' };
   }
-  if (!host || !user || !pass || !from) {
+  if (!cfg.host || !cfg.user || !cfg.pass || !cfg.from) {
     return {
       ok: false,
       error: 'Email is not configured (set SMTP_HOST, SMTP_USER and SMTP_PASS; SMTP_FROM is optional)',
     };
   }
 
-  let transport;
   try {
-    transport = nodemailer.createTransport({
-      host,
-      port,
-      secure: secureSetting ? secureSetting.toLowerCase() === 'true' : port === 465,
-      auth: { user, pass },
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 15000,
-    });
-    const message = { from, to: recipient, subject, text };
+    const transport = getSmtpTransport(cfg);
+    const message = { from: cfg.from, to: recipient, subject, text };
     if (options.html) message.html = options.html;
     if (Array.isArray(options.attachments) && options.attachments.length) message.attachments = options.attachments;
-    await transport.sendMail(message);
-    return { ok: true };
+    const info = await transport.sendMail(message);
+    return { ok: true, messageId: info.messageId || null };
   } catch (err) {
     return { ok: false, error: `SMTP email request failed: ${err.message || String(err)}` };
-  } finally {
-    if (transport) transport.close();
   }
 }
 
@@ -209,16 +229,21 @@ async function deliverTicketOutbound(ticketId, { eventKey = 'created', status, r
     ticket.emailRecipients.filter(isEmail).map((address) => [address.toLowerCase(), address])
   ).values()];
   const message = buildTicketMessage(ticket, status);
+  // Claim every recipient up front (synchronous DB writes), then send in
+  // parallel through the pooled transport instead of one slow handshake at a time.
+  const emailJobs = [];
   for (const recipient of emailRecipients) {
     const previous = lastDelivery(ticketId, eventKey, 'email', recipient);
     if (previous && (!retryFailedOnly || previous.status !== 'failed')) continue;
     if (retryFailedOnly && !previous) continue;
     const deliveryId = claimDelivery(ticketId, 'email', recipient, eventKey);
-    if (!deliveryId) continue;
+    if (deliveryId) emailJobs.push({ recipient, deliveryId });
+  }
+  await Promise.all(emailJobs.map(async ({ recipient, deliveryId }) => {
     const result = await sendEmail(recipient, `NOC Desk - Ticket ${ticket.number}`, message);
     finishDelivery(deliveryId, result);
     results.emails.push({ recipient, ok: result.ok, error: result.ok ? null : result.error });
-  }
+  }));
 
   for (const number of [...new Set(ticket.whatsappNumbers.filter(isWhatsappNumber))]) {
     const previous = lastDelivery(ticketId, eventKey, 'whatsapp', number);

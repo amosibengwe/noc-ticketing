@@ -235,6 +235,16 @@ the server must exactly match Meta's approved template. Recipients must have
 consented to WhatsApp notifications. Configure credentials in the hosting
 environment or an untracked local environment file; never commit them.
 
+Reports can also be shared through WhatsApp click-to-chat. Set
+`PUBLIC_REPORT_BASE_URL` to the public HTTPS origin (for example, the active
+Tailscale Funnel address) and optionally set `REPORT_SHARE_TTL_DAYS` (default
+30, maximum 90). The share action opens `wa.me` with a concise report summary
+and a read-only link to the full report; the recipient must tap Send in WhatsApp.
+The phone-number field is optional; when blank, WhatsApp opens its contact
+selector with the report message ready.
+Report links are unguessable and expire. Do not use localhost or a private-network
+URL for this setting.
+
 For Docker Compose, export the variables in the shell or provide them through a
 local, untracked `.env` file. Live email testing requires valid SMTP credentials
 and a sender address accepted by the SMTP provider. WhatsApp testing requires test

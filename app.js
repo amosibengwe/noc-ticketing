@@ -772,6 +772,13 @@ async function enterApp(me) {
 
   // Role-based actions: creation buttons exist only for roles that may use them.
   $('#btnNewTicket').classList.toggle('hidden', !S.permissions.canCreateTickets);
+  // Shift activity reports are for NOC operators, technicians and admins.
+  $$('.js-open-report').forEach((btn) => btn.classList.toggle('hidden', !S.permissions.canGenerateReports));
+  // Hourly inspection checklist and Daily Shift Report are Technician-only creation.
+  $('#btnOpenInspection')?.classList.toggle('hidden', S.user?.role !== 'technician');
+  $('#btnOpenDailyShift')?.classList.toggle('hidden', S.user?.role !== 'technician');
+  // WhatsApp report sending is for NOC operators, technicians and administrators.
+  $('#btnOpenWhatsApp')?.classList.toggle('hidden', !['admin', 'super_admin', 'noc_operator', 'technician'].includes(S.user?.role));
   $('#btnImport')?.classList.toggle('hidden', !S.permissions.isAdmin);
 
   applyTheme(document.documentElement.dataset.theme || 'dark', false);
@@ -828,8 +835,9 @@ function renderThemePicker() {
   const host = $('#themeOptions');
   if (!host) return;
   const current = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  const preference = document.documentElement.dataset.themePreference === 'system' ? 'system' : current;
   host.querySelectorAll('[data-theme-choice]').forEach((button) => {
-    const selected = button.dataset.themeChoice === current;
+    const selected = button.dataset.themeChoice === preference;
     button.classList.toggle('selected', selected);
     button.setAttribute('aria-pressed', selected ? 'true' : 'false');
     const marker = button.querySelector('.theme-current');
@@ -838,11 +846,16 @@ function renderThemePicker() {
 }
 
 function applyTheme(theme, persist = true) {
-  const next = theme === 'light' ? 'light' : 'dark';
-  document.documentElement.dataset.theme = next;
+  const root = document.documentElement;
+  const preference = theme === 'system' ? 'system' : 'user';
+  const next = theme === 'system' ? systemTheme() : theme === 'light' ? 'light' : 'dark';
+  root.dataset.theme = next;
   if (persist) {
-    document.documentElement.dataset.themePreference = 'user';
-    try { localStorage.setItem('noc-desk-theme', next); } catch (_) { /* storage may be disabled */ }
+    root.dataset.themePreference = preference;
+    try {
+      localStorage.setItem('noc-desk-theme-mode', preference === 'system' ? 'system' : next);
+      localStorage.removeItem('noc-desk-theme');
+    } catch (_) { /* storage may be disabled */ }
   }
   const icon = $('#themeIcon');
   const toggle = $('#btnTheme');
@@ -854,6 +867,17 @@ function applyTheme(theme, persist = true) {
   }
   renderThemePicker();
 }
+
+try {
+  const systemThemeQuery = window.matchMedia('(prefers-color-scheme: light)');
+  const updateSystemTheme = (event) => {
+    if (document.documentElement.dataset.themePreference === 'system') {
+      applyTheme(event.matches ? 'light' : 'dark', false);
+    }
+  };
+  if (systemThemeQuery.addEventListener) systemThemeQuery.addEventListener('change', updateSystemTheme);
+  else systemThemeQuery.addListener(updateSystemTheme);
+} catch (_) { /* system appearance is unavailable */ }
 
 function renderTopbar() {
   const u = S.user;
@@ -3743,6 +3767,7 @@ async function exportData() {
 let reportData = null;
 let reportRecipients = [];
 let reportRange = null;
+let activityReportShare = null;
 
 function localDateInputValue(date = new Date()) {
   const y = date.getFullYear();
@@ -3819,18 +3844,28 @@ function currentShiftDefault() {
 }
 
 function openReportModal() {
+  if (S.permissions && S.permissions.canGenerateReports === false) {
+    return toast('Shift reports are available to the NOC team.');
+  }
   const shiftDefault = currentShiftDefault();
   $('#reportDate').value = shiftDefault.date;
   $('#reportShift').value = shiftDefault.shift;
   $('#reportStart').value = shiftDefault.start;
   $('#reportEnd').value = shiftDefault.end;
   $('#reportExtraEmails').value = '';
+  const waExtra0 = $('#reportWaExtra'); if (waExtra0) waExtra0.value = '';
+  $('#reportWaNumber').value = '';
+  $('#btnReportWaShare')?.classList.add('hidden');
+  if ($('#btnReportWaShare')) $('#btnReportWaShare').disabled = true;
+  $('#btnActivityShareView')?.classList.add('hidden');
+  if ($('#btnActivityShareView')) $('#btnActivityShareView').disabled = true;
+  activityReportShare = null;
   $('#reportNote').value = '';
   $('#reportEmailStatus').textContent = '';
   reportData = null;
   reportRange = null;
   $('#btnPrintReport').disabled = true;
-  $('#btnSendReportEmail').disabled = true;
+  const sendAllBtn0 = $('#btnSendReportAll'); if (sendAllBtn0) sendAllBtn0.disabled = true;
   $('#reportSummary').innerHTML = '';
   $('#reportCreators').innerHTML = '';
   const banner0 = $('#reportPeriodBanner');
@@ -3839,6 +3874,7 @@ function openReportModal() {
   openModal('modalReport');
   updateReportShiftHint();
   loadReportRecipients();
+  loadReportWaRecipients();
   generateActivityReport();
 }
 
@@ -3881,7 +3917,9 @@ async function generateActivityReport() {
     reportData = await api('GET', `/api/reports/activity?${qs}`);
     renderActivityReport();
     $('#btnPrintReport').disabled = false;
-    $('#btnSendReportEmail').disabled = false;
+    $('#btnActivityShareView')?.classList.remove('hidden');
+    if ($('#btnActivityShareView')) $('#btnActivityShareView').disabled = false;
+    const sendAllBtn1 = $('#btnSendReportAll'); if (sendAllBtn1) sendAllBtn1.disabled = false;
   } catch (ex) {
     reportData = null;
     $('#reportSummary').innerHTML = '';
@@ -4033,30 +4071,1048 @@ function printActivityReport() {
   win.document.close();
 }
 
-async function sendActivityReportEmail() {
-  if (!reportData) return toast('Generate the report first');
-  const ids = $$('#reportRecipients input[type="checkbox"]:checked').map((c) => c.value);
-  const extra = $('#reportExtraEmails').value.trim();
-  if (!ids.length && !extra) return toast('Select recipients or enter email addresses');
-  if (!reportRange) return toast('Generate the report for a shift first');
-  const btn = $('#btnSendReportEmail');
+function activityEmailPayload() {
+  return {
+    from: reportRange.from,
+    to: reportRange.to,
+    label: reportRange.label,
+    recipientIds: $$('#reportRecipients input[type="checkbox"]:checked').map((c) => c.value),
+    extraEmails: $('#reportExtraEmails').value.trim(),
+    note: $('#reportNote').value,
+  };
+}
+
+async function postActivityReportEmail() {
+  const payload = activityEmailPayload();
+  if (!payload.recipientIds.length && !payload.extraEmails) return { skipped: true };
+  const result = await api('POST', '/api/reports/activity/email', payload);
+  let reportShare = null;
+  let shareError = '';
+  const whatsappNumber = $('#reportWaNumber')?.value.trim() || '';
+  if (whatsappNumber) {
+    try {
+      reportShare = await api('POST', '/api/report-shares', {
+        reportType: 'activity',
+        from: reportRange.from,
+        to: reportRange.to,
+        label: reportRange.label,
+        whatsappNumber,
+      });
+    } catch (ex) {
+      shareError = ex.message || 'Could not save the WhatsApp recipient';
+    }
+  }
+  return { ok: true, result, reportShare, shareError };
+}
+
+async function postActivityReportWhatsApp() {
+  const phones = [...new Set([
+    ...$$('#reportWaRecipients input[type="checkbox"]:checked').map((c) => c.value),
+    ...($('#reportWaExtra')?.value || '').split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean),
+  ])];
+  if (!phones.length) return { skipped: true };
+  const note = ($('#reportNote')?.value || '').trim();
+  const result = await api('POST', '/api/whatsapp/send', {
+    reportType: 'activity',
+    from: reportRange.from,
+    to: reportRange.to,
+    label: reportRange.label,
+    recipients: phones,
+    message: note || `NOC Shift Activity Report ${reportRange.from} to ${reportRange.to}`,
+  });
+  return { ok: true, result, count: phones.length };
+}
+
+async function loadReportWaRecipients() {
+  const box = $('#reportWaRecipients');
+  if (!box) return;
+  try {
+    const { items } = await api('GET', '/api/whatsapp/recipients');
+    if (!items.length) { box.innerHTML = '<span class="muted">No saved numbers — add one below.</span>'; return; }
+    box.innerHTML = items.map((r) => `
+      <label class="wa-rcp">
+        <input type="checkbox" value="${esc(r.phone)}" checked />
+        <span class="wa-rcp-phone">${esc(r.phone)}</span>
+        ${r.name ? `<small>${esc(r.name)}</small>` : ''}
+      </label>`).join('');
+  } catch (ex) {
+    box.innerHTML = `<span class="muted">${esc(ex.message)}</span>`;
+  }
+}
+
+// One action sends the generated report through both Email and WhatsApp.
+async function sendActivityReportAll() {
+  if (!reportData || !reportRange) return toast('Generate the report first');
+  const hasEmail = $$('#reportRecipients input:checked').length || ($('#reportExtraEmails')?.value || '').trim();
+  const hasWa = $$('#reportWaRecipients input:checked').length || ($('#reportWaExtra')?.value || '').trim();
+  if (!hasEmail && !hasWa) return toast('Add an email or WhatsApp recipient');
+
+  const btn = $('#btnSendReportAll');
   const status = $('#reportEmailStatus');
   btn.disabled = true;
-  status.textContent = 'Sending…';
+  status.textContent = 'Sending report…';
+
+  const [emailR, waR] = await Promise.allSettled([postActivityReportEmail(), postActivityReportWhatsApp()]);
+  const parts = [];
+  let failed = false;
+
+  if (emailR.status === 'fulfilled' && emailR.value && !emailR.value.skipped) {
+    const n = emailR.value.result.recipients?.length || 0;
+    parts.push(`📧 Email queued to ${n}`);
+    if (emailR.value.shareError) {
+      failed = true;
+      parts.push(`💬 Share link unavailable: ${emailR.value.shareError}`);
+    }
+  } else if (emailR.status === 'rejected') {
+    failed = true;
+    parts.push(`📧 Email failed: ${emailR.reason?.message || 'error'}`);
+  }
+
+  if (waR.status === 'fulfilled' && waR.value && !waR.value.skipped) {
+    const r = waR.value.result;
+    const sent = r.results?.filter((x) => x.status === 'sent').length || 0;
+    const total = r.results?.length || waR.value.count;
+    if (r.ok) parts.push(`💬 WhatsApp sent to ${sent}/${total}`);
+    else { failed = true; parts.push(`💬 WhatsApp failed: ${r.results?.[0]?.error || 'not sent'}`); }
+  } else if (waR.status === 'rejected') {
+    failed = true;
+    parts.push(`💬 WhatsApp failed: ${waR.reason?.message || 'error'}`);
+  }
+
+  activityReportShare = emailR.status === 'fulfilled' ? emailR.value?.reportShare || null : null;
+  const shareSucceeded = (emailR.status === 'fulfilled' && emailR.value && !emailR.value.skipped)
+    || Boolean(activityReportShare)
+    || (waR.status === 'fulfilled' && waR.value && !waR.value.skipped && waR.value.result?.ok);
+  if (shareSucceeded) {
+    const shareButton = $('#btnReportWaShare');
+    shareButton?.classList.remove('hidden');
+    if (shareButton) shareButton.disabled = false;
+  }
+  status.textContent = parts.join('   ·   ');
+  toast(failed ? 'Report delivery completed with some failures' : 'Report delivery completed');
+  btn.disabled = false;
+  if (!failed && !shareSucceeded) setTimeout(() => closeModal('modalReport'), 1600);
+}
+
+function reportShareButton(reportType, reportId, label = 'Share on WhatsApp') {
+  const attr = reportType === 'daily_shift' ? 'data-ds-wa' : 'data-insp-wa';
+  return `<button class="btn wa-btn small" type="button" ${attr}="${esc(reportId || '')}">${esc(label)}</button>`;
+}
+
+function openActivityWaShare() {
+  if (!reportData || !reportRange) return toast('Generate the report first');
+  openWaShare({
+    reportType: 'activity',
+    from: reportRange.from,
+    to: reportRange.to,
+    label: reportRange.label,
+    activity: reportData,
+    title: 'NOC Shift Activity Report',
+    date: reportRange.label,
+    reference: activityReportShare?.reference || '',
+    share: activityReportShare,
+    savedNumber: activityReportShare?.whatsappNumber || $('#reportWaNumber').value.trim(),
+  });
+}
+/* ============================================================
+   Technician Hourly Inspection Checklist
+   ============================================================ */
+
+const INSP_TOTAL_HOURS = 24;
+const INSP_HOURS = Array.from({ length: INSP_TOTAL_HOURS }, (_, i) => {
+  const h = (7 + i) % 24;
+  return { index: i, label: `${String(h).padStart(2, '0')}:00` };
+});
+const INSP_ACTIVITIES = [
+  'General equipment status.',
+  'Electrical system status - panels, breakers and indicators.',
+  'Generator A status - controller, alarms and readiness.',
+  'Generator B status - controller, alarms and readiness.',
+  'Generator A fuel level and visible leaks.',
+  'Generator B fuel level and visible leaks.',
+  'TCO A status.',
+  'TCO B status.',
+  'UPS 1A-4A status, operating mode and alarms.',
+  'UPS 1B-4B status, operating mode and alarms.',
+  'Battery system status, charger and alarms.',
+  'Transformer status, indicators, noise and leaks.',
+  'HVAC/Cooling status - Data Hall CRAC operation, alarms and airflow.',
+].map((label, i) => ({ key: `a${i + 1}`, label }));
+
+const inspState = { report: null, hoursByIndex: {}, draft: {}, currentHour: 0 };
+
+function inspDefaultShift() {
+  const h = new Date().getHours();
+  if (h >= 6 && h < 14) return 'Morning';
+  if (h >= 14 && h < 22) return 'Evening';
+  return 'Night';
+}
+
+function populateInspDatalists() {
+  const sites = S.dcs || [];
+  const siteList = $('#inspSiteList');
+  const codeList = $('#inspSiteCodeList');
+  const supList = $('#inspSupervisorList');
+  if (siteList) siteList.innerHTML = sites.map((d) => `<option value="${esc(d.name)}"></option>`).join('');
+  if (codeList) codeList.innerHTML = sites.map((d) => `<option value="${esc(d.code || '')}"></option>`).join('');
+  if (supList) {
+    const sups = (S.supervisors || []).filter((s) => s.email);
+    supList.innerHTML = sups.map((s) => `<option value="${esc(s.email)}">${esc(s.name)}</option>`).join('');
+  }
+}
+
+function setInspStatus(text) {
+  const el = $('#inspSaveStatus');
+  if (el) el.textContent = text || '';
+}
+
+function openInspectionModal() {
+  inspState.report = null;
+  inspState.hoursByIndex = {};
+  inspState.draft = {};
+  inspState.currentHour = 0;
+  $('#inspSiteName').value = '';
+  $('#inspSiteCode').value = '';
+  $('#inspDate').value = localDateInputValue();
+  $('#inspShift').value = inspDefaultShift();
+  $('#inspTechs').value = S.user?.name || '';
+  $('#inspSupervisorEmail').value = '';
+  $('#inspWhatsappNumber').value = '';
+  $('#inspWorkspace').classList.add('hidden');
+  $('#inspProgressBar').style.width = '0%';
+  $('#inspProgressText').textContent = `0/${INSP_TOTAL_HOURS} hours saved`;
+  $('#inspFailurePill').classList.add('hidden');
+  $('#inspHours').innerHTML = '';
+  $('#inspActivities').innerHTML = '';
+  $('#inspCurrentHourTitle').textContent = 'Hour 07:00';
+  $('#btnInspGenerate').disabled = true;
+  $('#btnInspGenerate').textContent = 'Generate report & email PDF';
+  $('#btnInspDownload').classList.add('hidden');
+  $('#btnInspDownload').removeAttribute('href');
+  $('#btnInspShare').classList.add('hidden');
+  setInspStatus('');
+  populateInspDatalists();
   try {
-    const result = await api('POST', '/api/reports/activity/email', {
-      from: reportRange.from,
-      to: reportRange.to,
-      label: reportRange.label,
-      recipientIds: ids,
-      extraEmails: extra,
-      note: $('#reportNote').value,
-    });
-    status.textContent = `Sent to ${result.recipients.length} recipient${result.recipients.length === 1 ? '' : 's'}: ${result.recipients.join(', ')}`;
-    toast('Activity report emailed');
+    const p = populateSupervisorSelect();
+    if (p && typeof p.then === 'function') p.then(populateInspDatalists).catch(() => {});
+  } catch (_) { /* supervisors optional */ }
+  openModal('modalInspection');
+  loadInspHistoryList().catch(() => {});
+}
+
+function fillInspHeader(r) {
+  $('#inspSiteName').value = r.siteName || '';
+  $('#inspSiteCode').value = r.siteCode || '';
+  $('#inspDate').value = r.inspectionDate || localDateInputValue();
+  $('#inspShift').value = r.shift || 'Morning';
+  $('#inspTechs').value = r.technicianNames || '';
+  $('#inspSupervisorEmail').value = r.supervisorEmail || '';
+  $('#inspWhatsappNumber').value = r.whatsappNumber || '';
+}
+
+function hydrateInspection(report) {
+  inspState.report = report;
+  inspState.hoursByIndex = {};
+  inspState.draft = {};
+  (report.hours || []).forEach((h) => {
+    inspState.hoursByIndex[h.hourIndex] = h;
+    inspState.draft[h.hourIndex] = JSON.parse(JSON.stringify(h.results || {}));
+  });
+  $('#inspWorkspace').classList.remove('hidden');
+  const submitted = report.status === 'completed' && report.emailStatus === 'sent';
+  const gen = $('#btnInspGenerate');
+  gen.disabled = submitted || (report.hoursCompleted || 0) < INSP_TOTAL_HOURS;
+  gen.textContent = submitted ? '✓ Submitted & emailed' : 'Generate report & email PDF';
+  const dl = $('#btnInspDownload');
+  if (report.pdfStoredName) {
+    dl.classList.remove('hidden');
+    dl.href = `/api/inspections/${report.id}/pdf`;
+  } else {
+    dl.classList.add('hidden');
+  }
+  $('#btnInspShare').classList.remove('hidden');
+  renderInspHours();
+  const firstIncomplete = INSP_HOURS.find((h) => !inspState.hoursByIndex[h.index])?.index ?? 0;
+  selectInspHour(firstIncomplete);
+  updateInspProgress(report.hoursCompleted || 0, report.failureCount || 0);
+}
+
+async function startInspection() {
+  const payload = {
+    siteName: $('#inspSiteName').value.trim(),
+    siteCode: $('#inspSiteCode').value.trim(),
+    inspectionDate: $('#inspDate').value,
+    shift: $('#inspShift').value,
+    technicianNames: $('#inspTechs').value.trim(),
+    supervisorEmail: $('#inspSupervisorEmail').value.trim(),
+    whatsappNumber: $('#inspWhatsappNumber').value.trim(),
+  };
+  if (!payload.siteName) return toast('Site name is required');
+  if (!payload.inspectionDate) return toast('Inspection date is required');
+  if (!payload.technicianNames) return toast('Technician name(s) required');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.supervisorEmail)) return toast('Valid supervisor email required');
+
+  const btn = $('#btnInspStart');
+  btn.disabled = true;
+  setInspStatus('Starting checklist…');
+  try {
+    const created = await api('POST', '/api/inspections', payload);
+    const { report } = await api('GET', `/api/inspections/${created.report.id}`);
+    fillInspHeader(report);
+    hydrateInspection(report);
+    setInspStatus(created.resumed ? 'Resumed saved checklist' : 'Checklist started — select an hour');
   } catch (ex) {
-    status.textContent = '';
-    toast(ex.message || 'Could not send report');
+    setInspStatus('');
+    toast(ex.message || 'Could not start checklist');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderInspHours() {
+  const box = $('#inspHours');
+  if (!box) return;
+  box.innerHTML = INSP_HOURS.map((h) => {
+    const saved = inspState.hoursByIndex[h.index];
+    const active = h.index === inspState.currentHour;
+    const bad = (saved?.failureCount || 0) > 0;
+    const cls = ['insp-hour', active ? 'active' : '', saved ? 'done' : '', bad ? 'has-bad' : ''].filter(Boolean).join(' ');
+    const mark = bad ? '<i class="insp-hour-dot" title="Has NOT OK items"></i>'
+      : saved ? '<i class="insp-hour-check">✓</i>' : '';
+    return `<button type="button" role="tab" data-insp-hour="${h.index}" class="${cls}" title="${h.label}${bad ? ' · NOT OK items' : saved ? ' · saved' : ''}">${h.label}${mark}</button>`;
+  }).join('');
+}
+
+function selectInspHour(index) {
+  inspState.currentHour = index;
+  if (!inspState.draft[index]) inspState.draft[index] = {};
+  $('#inspCurrentHourTitle').textContent = `Hour ${INSP_HOURS[index].label} · ${index + 1}/${INSP_TOTAL_HOURS}`;
+  renderInspHours();
+  renderInspActivities();
+}
+
+function renderInspActivities() {
+  const box = $('#inspActivities');
+  if (!box) return;
+  const idx = inspState.currentHour;
+  const results = inspState.draft[idx] || {};
+  box.innerHTML = INSP_ACTIVITIES.map((a, i) => {
+    const item = results[a.key] || {};
+    const bad = item.s === 'notok';
+    return `<div class="insp-activity ${bad ? 'is-bad' : ''}" data-act-row="${a.key}">
+      <div class="insp-act-main">
+        <span class="insp-act-label"><b>${i + 1}.</b> ${esc(a.label)}</span>
+        <div class="insp-choices">
+          <button type="button" class="insp-choice ok ${item.s === 'ok' ? 'selected' : ''}" data-insp-choice="ok" data-act="${a.key}">✓ OK</button>
+          <button type="button" class="insp-choice bad ${bad ? 'selected' : ''}" data-insp-choice="notok" data-act="${a.key}">✕ NOT OK</button>
+        </div>
+      </div>
+      <div class="insp-remark-wrap ${bad ? '' : 'hidden'}">
+        <input type="text" data-insp-remark="${a.key}" maxlength="1000"
+          placeholder="Remark / observed issue (required for NOT OK)" value="${esc(item.r || '')}" />
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function updateInspProgress(completed, failures) {
+  const pct = Math.round((completed / INSP_TOTAL_HOURS) * 100);
+  $('#inspProgressBar').style.width = `${pct}%`;
+  $('#inspProgressText').textContent = `${completed}/${INSP_TOTAL_HOURS} hours saved`;
+  const pill = $('#inspFailurePill');
+  if (failures > 0) {
+    pill.classList.remove('hidden');
+    pill.textContent = `${failures} NOT OK item${failures === 1 ? '' : 's'}`;
+  } else {
+    pill.classList.add('hidden');
+  }
+  const gen = $('#btnInspGenerate');
+  const submitted = inspState.report?.status === 'completed' && inspState.report?.emailStatus === 'sent';
+  if (gen && !submitted) gen.disabled = completed < INSP_TOTAL_HOURS;
+}
+
+async function saveInspHour(advance) {
+  if (!inspState.report) return toast('Start the checklist first');
+  const idx = inspState.currentHour;
+  const results = inspState.draft[idx] || {};
+  for (const a of INSP_ACTIVITIES) {
+    const item = results[a.key];
+    if (!item || (item.s !== 'ok' && item.s !== 'notok')) {
+      return toast(`Mark "${a.label}" as OK or NOT OK for ${INSP_HOURS[idx].label}`);
+    }
+    if (item.s === 'notok' && !(item.r || '').trim()) {
+      return toast(`Remark required for NOT OK: ${a.label}`);
+    }
+  }
+  setInspStatus('Saving…');
+  try {
+    const r = await api('PUT', `/api/inspections/${inspState.report.id}/hours/${idx}`, { results });
+    inspState.hoursByIndex[idx] = {
+      hourIndex: idx, hourLabel: INSP_HOURS[idx].label, results, failureCount: r.hour.failureCount,
+    };
+    updateInspProgress(r.hoursCompleted, r.failureCount);
+    renderInspHours();
+    setInspStatus(`Saved ${INSP_HOURS[idx].label} ✓`);
+    if (advance && idx < INSP_TOTAL_HOURS - 1) selectInspHour(idx + 1);
+    else renderInspActivities();
+  } catch (ex) {
+    setInspStatus('');
+    toast(ex.message || 'Could not save this hour');
+  }
+}
+
+async function generateInspection() {
+  if (!inspState.report) return;
+  if (!window.confirm('Generate the final PDF and email it to the supervisor? This marks the checklist as submitted and prevents duplicate submissions.')) return;
+  const btn = $('#btnInspGenerate');
+  btn.disabled = true;
+  setInspStatus('Generating PDF and emailing…');
+  try {
+    const r = await api('POST', `/api/inspections/${inspState.report.id}/generate`, {});
+    inspState.report.status = 'completed';
+    inspState.report.emailStatus = 'sent';
+    inspState.report.pdfStoredName = r.fileName;
+    btn.textContent = '✓ Submitted & emailed';
+    const dl = $('#btnInspDownload');
+    dl.classList.remove('hidden');
+    dl.href = `/api/inspections/${r.reportId}/pdf`;
+    $('#btnInspShare').classList.remove('hidden');
+    setInspStatus('PDF generated and emailed to supervisor ✓');
+    toast('Inspection report emailed with PDF');
+    loadInspHistoryList().catch(() => {});
+  } catch (ex) {
+    btn.disabled = false;
+    setInspStatus('');
+    toast(ex.message || 'Could not generate/email the report');
+  }
+}
+
+async function loadInspHistoryList() {
+  const box = $('#inspHistoryRows');
+  if (!box) return;
+  try {
+    const { items } = await api('GET', '/api/inspections');
+    if (!items.length) {
+      box.innerHTML = `<tr><td colspan="8" class="muted" style="padding:18px;text-align:center;">No inspection reports yet.</td></tr>`;
+      return;
+    }
+    box.innerHTML = items.map((r) => {
+      const fail = r.failureCount > 0
+        ? `<span class="insp-bad-pill">${r.failureCount} NOT OK</span>`
+        : '<span class="insp-ok-pill">All OK</span>';
+      const email = r.emailStatus === 'sent'
+        ? '<span class="insp-ok-pill">Emailed</span>'
+        : r.emailStatus === 'failed'
+          ? '<span class="insp-bad-pill">Failed</span>'
+          : '<span class="muted">Draft</span>';
+      return `<tr>
+        <td class="nowrap">${esc(r.inspectionDate)}</td>
+        <td>${esc(r.shift)}</td>
+        <td><strong>${esc(r.siteName)}</strong>${r.siteCode ? `<br><small class="muted">${esc(r.siteCode)}</small>` : ''}</td>
+        <td>${esc(r.technicianNames)}</td>
+        <td class="center">${r.hoursCompleted}/${INSP_TOTAL_HOURS}</td>
+        <td>${fail}</td>
+        <td>${email}</td>
+        <td class="insp-hist-actions">
+          <a class="btn ghost small" href="/api/inspections/${r.id}/pdf" target="_blank" rel="noopener">PDF</a>
+          <button class="btn ghost small" type="button" data-insp-resume="${esc(r.id)}">Open</button>
+          ${reportShareButton('inspection', r.id)}
+        </td>
+      </tr>`;
+    }).join('');
+  } catch (ex) {
+    box.innerHTML = `<tr><td colspan="8" class="muted" style="padding:18px;text-align:center;">${esc(ex.message || 'Could not load history')}</td></tr>`;
+  }
+}
+
+async function openInspHistory() {
+  openModal('modalInspectionHistory');
+  await loadInspHistoryList();
+}
+
+async function resumeInspection(id) {
+  closeModal('modalInspectionHistory');
+  openInspectionModal();
+  try {
+    const { report } = await api('GET', `/api/inspections/${id}`);
+    fillInspHeader(report);
+    hydrateInspection(report);
+  } catch (ex) {
+    toast(ex.message || 'Could not open this report');
+  }
+}
+
+/* ============================================================
+   Technician Daily Shift Report (schema-driven equipment log)
+   ============================================================ */
+
+const dsState = { schema: null, reportId: null, data: {}, reportDate: '', shift: 'Day', dcName: '', whatsappNumber: '', viewReport: null };
+
+function dsDefaultShift() {
+  const h = new Date().getHours();
+  return h >= 6 && h < 18 ? 'Day' : 'Night';
+}
+
+async function dsEnsureSchema() {
+  if (dsState.schema) return dsState.schema;
+  const res = await api('GET', '/api/daily-shift-reports/schema');
+  dsState.schema = res.schema;
+  return dsState.schema;
+}
+
+function dsKey(section, field) {
+  return `${section.id}::${field.k}`;
+}
+function dsUnitKey(section, ui, col) {
+  return `${section.id}::${ui}::${col.k}`;
+}
+function dsOptionTone(fieldOrCol, value) {
+  const opt = (fieldOrCol.options || []).find((o) => o.v === value);
+  return opt?.t || '';
+}
+
+function dsMetaHtml() {
+  const tech = esc(S.user?.name || 'Technician');
+  const dc = esc(dsState.dcName || (S.dcs?.[0]?.name) || 'Not assigned');
+  return `
+    <span class="ds-meta-item">Technician <strong>${tech}</strong></span>
+    <span class="ds-meta-item">Data centre <strong>${dc}</strong></span>
+    <label class="ds-meta-item ds-meta-input">Date
+      <input type="date" id="dsDate" value="${esc(dsState.reportDate)}" ${dsState.reportId ? 'disabled' : ''} />
+    </label>
+    <label class="ds-meta-item ds-meta-input">Shift
+      <select id="dsShift" ${dsState.reportId ? 'disabled' : ''}>
+        <option ${dsState.shift === 'Day' ? 'selected' : ''}>Day</option>
+        <option ${dsState.shift === 'Night' ? 'selected' : ''}>Night</option>
+      </select>
+    </label>`;
+}
+
+function dsRenderField(section, f, data, readOnly) {
+  const key = dsKey(section, f);
+  const value = data[key] ?? '';
+  const tone = f.type === 'select' ? dsOptionTone(f, value) : (f.tone && String(value).trim() ? f.tone : '');
+  const span = f.span === 2 || f.type === 'textarea' ? ' ds-span-2' : '';
+  const toneCls = tone ? ` ds-tone-${tone}` : '';
+  if (readOnly) {
+    return `<div class="ds-field ro${span}${toneCls}">
+      <span class="ds-label">${esc(f.label)}</span>
+      <span class="ds-ro-value">${value === '' || value == null ? '—' : esc(String(value))}${f.unit && value !== '' ? ` ${esc(f.unit)}` : ''}</span>
+    </div>`;
+  }
+  let control;
+  if (f.type === 'textarea') {
+    control = `<textarea data-ds-key="${esc(key)}" rows="3" placeholder="${esc(f.placeholder || '')}">${esc(value)}</textarea>`;
+  } else if (f.type === 'select') {
+    control = `<select data-ds-key="${esc(key)}">
+      <option value="">—</option>
+      ${(f.options || []).map((o) => `<option value="${esc(o.v)}" data-tone="${esc(o.t || '')}" ${o.v === value ? 'selected' : ''}>${esc(o.v)}</option>`).join('')}
+    </select>`;
+  } else {
+    control = `<input type="${f.type === 'number' ? 'number' : 'text'}" step="${f.step || 'any'}" data-ds-key="${esc(key)}"
+      value="${esc(value)}" placeholder="${esc(f.placeholder || '')}" ${f.unit ? `data-unit="${esc(f.unit)}"` : ''} />`;
+  }
+  return `<label class="ds-field${span}${toneCls}">
+    <span class="ds-label">${esc(f.label)}${f.unit ? ` <em>${esc(f.unit)}</em>` : ''}</span>
+    ${control}
+  </label>`;
+}
+
+function dsRenderUnitCard(section, unit, ui, data, readOnly) {
+  const cells = section.columns.map((c) => {
+    const key = dsUnitKey(section, ui, c);
+    const value = data[key] ?? '';
+    const tone = c.type === 'select' ? dsOptionTone(c, value) : '';
+    if (readOnly) {
+      return `<div class="ds-unit-cell${tone ? ` ds-tone-${tone}` : ''}">
+        <span class="ds-label">${esc(c.label)}</span>
+        <span class="ds-ro-value">${value === '' ? '—' : esc(String(value))}</span>
+      </div>`;
+    }
+    let input;
+    if (c.type === 'select') {
+      input = `<select data-ds-key="${esc(key)}">
+        <option value="">—</option>
+        ${(c.options || []).map((o) => `<option value="${esc(o.v)}" data-tone="${esc(o.t || '')}" ${o.v === value ? 'selected' : ''}>${esc(o.v)}</option>`).join('')}
+      </select>`;
+    } else {
+      input = `<input type="${c.type === 'number' ? 'number' : 'text'}" step="any" data-ds-key="${esc(key)}" value="${esc(value)}" placeholder="${esc(c.placeholder || '')}" />`;
+    }
+    return `<label class="ds-unit-cell${tone ? ` ds-tone-${tone}` : ''}">
+      <span class="ds-label">${esc(c.label)}</span>${input}
+    </label>`;
+  }).join('');
+  const bad = section.columns.some((c) => c.type === 'select' && dsOptionTone(c, data[dsUnitKey(section, ui, c)]) === 'bad');
+  return `<div class="ds-unit ${bad ? 'ds-unit-bad' : ''}">
+    <div class="ds-unit-head"><span>${esc(unit)}</span>${bad ? '<i class="ds-sev-dot" title="Fault / alarm"></i>' : ''}</div>
+    <div class="ds-unit-grid">${cells}</div>
+  </div>`;
+}
+
+function dsRenderSections(data, readOnly) {
+  return dsState.schema.sections.map((section) => {
+    if (section.kind === 'fields') {
+      return `<section class="ds-section">
+        <h3 class="ds-section-title">${esc(section.title)}</h3>
+        <div class="ds-fields">${section.fields.map((f) => dsRenderField(section, f, data, readOnly)).join('')}</div>
+      </section>`;
+    }
+    return `<section class="ds-section">
+      <h3 class="ds-section-title">${esc(section.title)}</h3>
+      <div class="ds-units">${section.units.map((u, ui) => dsRenderUnitCard(section, u, ui, data, readOnly)).join('')}</div>
+    </section>`;
+  }).join('');
+}
+
+function dsSyncMetaInputs() {
+  const d = $('#dsDate');
+  const s = $('#dsShift');
+  if (d) d.addEventListener('change', () => { dsState.reportDate = d.value; });
+  if (s) s.addEventListener('change', () => { dsState.shift = s.value; });
+}
+
+async function openDailyShift() {
+  try { await dsEnsureSchema(); } catch (ex) { return toast(ex.message || 'Could not load report form'); }
+  dsState.reportId = null;
+  dsState.data = {};
+  dsState.reportDate = localDateInputValue();
+  dsState.shift = dsDefaultShift();
+  dsState.dcName = S.dcs?.[0]?.name || '';
+  dsState.whatsappNumber = '';
+  dsState.viewReport = null;
+  $('#dsShareNumber').value = '';
+  $('#btnDsShareCurrent').classList.add('hidden');
+  $('#dsMeta').innerHTML = dsMetaHtml();
+  $('#dsForm').innerHTML = dsRenderSections(dsState.data, false);
+  dsSyncMetaInputs();
+  openModal('modalDailyShift');
+}
+
+async function resumeDailyShift(id) {
+  closeModal('modalDsHistory');
+  try {
+    await dsEnsureSchema();
+    const { report } = await api('GET', `/api/daily-shift-reports/${id}`);
+    dsState.reportId = report.id;
+    dsState.data = report.data || {};
+    dsState.reportDate = report.reportDate;
+    dsState.shift = report.shift;
+    dsState.dcName = report.dataCentreName || S.dcs?.[0]?.name || '';
+    dsState.whatsappNumber = report.whatsappNumber || '';
+    $('#dsShareNumber').value = dsState.whatsappNumber;
+    $('#btnDsShareCurrent').classList.remove('hidden');
+    $('#dsMeta').innerHTML = dsMetaHtml();
+    $('#dsForm').innerHTML = dsRenderSections(dsState.data, false);
+    dsSyncMetaInputs();
+    openModal('modalDailyShift');
+    toast(report.status === 'draft' ? 'Draft loaded — continue and save' : 'Report loaded');
+  } catch (ex) { toast(ex.message || 'Could not open report'); }
+}
+
+async function saveDailyShift(submit) {
+  if (!dsState.reportDate) return toast('Report date is required');
+  if (!['Day', 'Night'].includes(dsState.shift)) return toast('Select Day or Night shift');
+  const btn = submit ? $('#btnDsSubmit') : $('#btnDsDraft');
+  btn.disabled = true;
+  try {
+    const payload = {
+      reportDate: dsState.reportDate,
+      shift: dsState.shift,
+      data: dsState.data,
+      status: submit ? 'submitted' : 'draft',
+      whatsappNumber: $('#dsShareNumber').value.trim(),
+    };
+    let result;
+    if (dsState.reportId) {
+      result = await api('PUT', `/api/daily-shift-reports/${dsState.reportId}`, payload);
+    } else {
+      result = await api('POST', '/api/daily-shift-reports', payload);
+    }
+    dsState.reportId = result.report.id;
+    dsState.whatsappNumber = result.report.whatsappNumber || '';
+    $('#btnDsShareCurrent').classList.remove('hidden');
+    if (submit) {
+      toast('Daily Shift Report submitted and PDF saved');
+      setTimeout(() => closeModal('modalDailyShift'), 800);
+      loadDsHistory().catch(() => {});
+    } else {
+      toast('Draft saved');
+      const d = $('#dsDate'); const s = $('#dsShift');
+      if (d) d.disabled = true;
+      if (s) s.disabled = true;
+    }
+  } catch (ex) {
+    toast(ex.message || 'Could not save report');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function openDsHistory() {
+  $('#dsHistDate').value = '';
+  $('#dsHistShift').value = '';
+  openModal('modalDsHistory');
+  await loadDsHistory();
+}
+
+async function loadDsHistory() {
+  const box = $('#dsHistoryRows');
+  if (!box) return;
+  const date = $('#dsHistDate')?.value || '';
+  const shift = $('#dsHistShift')?.value || '';
+  const qs = new URLSearchParams();
+  if (date) qs.set('date', date);
+  if (shift) qs.set('shift', shift);
+  try {
+    const { items } = await api('GET', `/api/daily-shift-reports?${qs.toString()}`);
+    if (!items.length) {
+      box.innerHTML = `<tr><td colspan="8" class="muted" style="padding:18px;text-align:center;">No reports match these filters.</td></tr>`;
+      return;
+    }
+    box.innerHTML = items.map((r) => {
+      const status = r.status === 'submitted'
+        ? '<span class="insp-ok-pill">Submitted</span>'
+        : '<span class="insp-bad-pill" style="background:color-mix(in srgb,#b45309 14%,transparent);color:#b45309;">Draft</span>';
+      const faults = r.alarmCount > 0
+        ? `<span class="insp-bad-pill">${r.faultCount} · 🔥${r.alarmCount}</span>`
+        : r.faultCount > 0 ? `<span class="insp-bad-pill">${r.faultCount}</span>` : '<span class="insp-ok-pill">Normal</span>';
+      const canResume = r.status === 'draft';
+      return `<tr>
+        <td class="nowrap">${esc(r.reportDate)}</td>
+        <td>${esc(r.shift)}</td>
+        <td>${esc(r.technicianName)}</td>
+        <td>${esc(r.dataCentreName || '–')}</td>
+        <td>${status}</td>
+        <td class="center">${faults}</td>
+        <td class="nowrap">${r.submittedAt ? esc(fmtDateTime(r.submittedAt)) : '–'}</td>
+        <td class="insp-hist-actions">
+          <button class="btn ghost small" type="button" data-ds-view="${esc(r.id)}">View</button>
+          ${canResume ? `<button class="btn ghost small" type="button" data-ds-resume="${esc(r.id)}">Continue</button>` : ''}
+          <a class="btn ghost small" href="/api/daily-shift-reports/${r.id}/pdf" target="_blank" rel="noopener">PDF</a>
+          ${reportShareButton('daily_shift', r.id)}
+        </td>
+      </tr>`;
+    }).join('');
+  } catch (ex) {
+    box.innerHTML = `<tr><td colspan="8" class="muted" style="padding:18px;text-align:center;">${esc(ex.message || 'Could not load history')}</td></tr>`;
+  }
+}
+
+async function viewDsReport(id) {
+  try {
+    await dsEnsureSchema();
+    const { report } = await api('GET', `/api/daily-shift-reports/${id}`);
+    $('#dsViewTitle').textContent = `Daily Shift Report · ${report.reportDate} ${report.shift}`;
+    $('#dsViewSub').textContent = `${report.technicianName} · ${report.dataCentreName || 'No data centre'} · ${report.status === 'submitted' ? 'Submitted' : 'Draft'}`;
+    $('#dsViewBody').innerHTML = dsRenderSections(report.data || {}, true);
+    $('#dsViewPdf').href = `/api/daily-shift-reports/${report.id}/pdf`;
+    dsState.viewReport = report;
+    openModal('modalDsView');
+  } catch (ex) { toast(ex.message || 'Could not open report'); }
+}
+
+/* ============================================================
+   WhatsApp report delivery
+   ============================================================ */
+
+const waState = { config: null, recipients: [], presetType: null, presetId: null, reportItems: [] };
+
+function waDefaultMessage(label) {
+  return `Hello,\n\nPlease find attached the NOC report PDF: ${label}.\n\nRegards,\nNOC Desk`;
+}
+
+async function openWhatsApp(preset = {}) {
+  waState.presetType = preset.reportType || null;
+  waState.presetId = preset.reportId || null;
+  waState.activityRange = preset.activityRange || null;
+  $('#waSendResults').innerHTML = '';
+  $('#waSendStatus').textContent = '';
+  $('#waExtraNumbers').value = '';
+  const typeSel = $('#waReportType');
+  if (typeSel) typeSel.value = waState.presetType || 'daily_shift';
+  const label = waState.activityRange?.label
+    || (waState.presetType === 'activity' ? 'NOC Shift Activity Report' : 'the selected report');
+  $('#waMessage').value = waDefaultMessage(label);
+  openModal('modalWhatsApp');
+  await Promise.all([waLoadConfig(), waLoadRecipients(), waLoadHistory(), waLoadReports()]);
+}
+
+async function waLoadConfig() {
+  try {
+    waState.config = await api('GET', '/api/whatsapp/config');
+    const banner = $('#waConfigBanner');
+    if (waState.config.configured) {
+      banner.className = 'wa-config-banner ok';
+      banner.textContent = `WhatsApp Business API connected · Sender ${waState.config.senderNumber || ''} · Messages are sent as PDF documents.`;
+    } else {
+      banner.className = 'wa-config-banner warn';
+      banner.textContent = 'WhatsApp API credentials are not configured yet. Add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID in the server .env, then restart. Recipients and history still work.';
+    }
+    const isAdmin = ['admin', 'super_admin'].includes(S.user?.role);
+    $('#waAdminBox').classList.toggle('hidden', !isAdmin);
+    $('#waSaveWrap').classList.toggle('hidden', !isAdmin);
+  } catch (_) { /* banner optional */ }
+}
+
+async function waLoadRecipients() {
+  const box = $('#waRecipientList');
+  try {
+    const { items } = await api('GET', '/api/whatsapp/recipients');
+    waState.recipients = items;
+    if (!items.length) { box.innerHTML = '<span class="muted">No saved numbers yet — add one below.</span>'; return; }
+    const isAdmin = ['admin', 'super_admin'].includes(S.user?.role);
+    box.innerHTML = items.map((r) => `
+      <label class="wa-rcp">
+        <input type="checkbox" value="${esc(r.phone)}" checked />
+        <span class="wa-rcp-phone">${esc(r.phone)}</span>
+        ${r.name ? `<small>${esc(r.name)}</small>` : ''}
+        ${isAdmin ? `<button type="button" class="wa-rcp-del" data-wa-del="${esc(r.id)}" title="Remove ${esc(r.phone)}">×</button>` : ''}
+      </label>`).join('');
+  } catch (ex) {
+    box.innerHTML = `<span class="muted">${esc(ex.message)}</span>`;
+  }
+}
+
+async function waLoadReports() {
+  const type = $('#waReportType').value || 'daily_shift';
+  const sel = $('#waReportId');
+  if (type === 'activity') {
+    const range = waState.activityRange;
+    sel.innerHTML = `<option value="activity-current">${range?.label ? esc(range.label) : 'NOC Shift Activity Report (current period)'}</option>`;
+    sel.value = 'activity-current';
+    return;
+  }
+  sel.innerHTML = '<option value="latest">Latest generated report</option>';
+  try {
+    if (type === 'daily_shift') {
+      const { items } = await api('GET', '/api/daily-shift-reports');
+      const ready = items.filter((r) => r.status === 'submitted');
+      waState.reportItems = ready;
+      sel.innerHTML += ready.map((r) => `<option value="${esc(r.id)}">${esc(r.reportDate)} · ${esc(r.shift)} · ${esc(r.technicianName)}${r.faultCount ? ` · ${r.faultCount} fault(s)` : ''}</option>`).join('');
+    } else {
+      const { items } = await api('GET', '/api/inspections');
+      const ready = items.filter((r) => r.status === 'completed');
+      waState.reportItems = ready;
+      sel.innerHTML += ready.map((r) => `<option value="${esc(r.id)}">${esc(r.inspectionDate)} · ${esc(r.shift)} · ${esc(r.siteName)}</option>`).join('');
+    }
+  } catch (_) { /* keep latest option */ }
+  if (waState.presetType === type && waState.presetId) sel.value = waState.presetId;
+}
+
+function waStatusBadge(status) {
+  const map = {
+    sent: ['Sent', 'wa-st-sent'], delivered: ['Delivered', 'wa-st-delivered'],
+    read: ['Read', 'wa-st-read'], failed: ['Failed', 'wa-st-failed'], queued: ['Queued', 'wa-st-queued'],
+  };
+  const [label, cls] = map[status] || [status, 'wa-st-queued'];
+  return `<span class="wa-status ${cls}">${label}</span>`;
+}
+
+async function waLoadHistory() {
+  const box = $('#waHistoryRows');
+  try {
+    const { items } = await api('GET', '/api/whatsapp/messages?limit=80');
+    if (!items.length) { box.innerHTML = '<tr><td colspan="5" class="muted" style="padding:14px;text-align:center;">No WhatsApp sends yet.</td></tr>'; return; }
+    box.innerHTML = items.map((m) => `<tr>
+      <td class="nowrap"><small>${esc(fmtDateTime(m.createdAt))}</small></td>
+      <td><small>${esc(m.reportLabel || m.reportType)}</small></td>
+      <td class="nowrap">${esc(m.recipientPhone)}</td>
+      <td>${waStatusBadge(m.status)}${m.error ? `<div class="wa-err" title="${esc(m.error)}">${esc(String(m.error).slice(0, 60))}</div>` : ''}</td>
+      <td>${m.reportId && ['daily_shift', 'inspection'].includes(m.reportType)
+        ? reportShareButton(m.reportType, m.reportId) : '<span class="muted">—</span>'}</td>
+    </tr>`).join('');
+  } catch (ex) {
+    box.innerHTML = `<tr><td colspan="5" class="muted">${esc(ex.message)}</td></tr>`;
+  }
+}
+
+async function waAddRecipient() {
+  const phone = $('#waRcpPhone').value.trim();
+  const name = $('#waRcpName').value.trim();
+  if (!phone) return toast('Enter a WhatsApp number');
+  try {
+    await api('POST', '/api/whatsapp/recipients', { phone, name });
+    $('#waRcpPhone').value = ''; $('#waRcpName').value = '';
+    toast('Recipient added');
+    waLoadRecipients();
+  } catch (ex) { toast(ex.message); }
+}
+
+async function waSend() {
+  const reportType = $('#waReportType').value;
+  const reportId = $('#waReportId').value;
+  const message = $('#waMessage').value.trim();
+  const checked = [...document.querySelectorAll('#waRecipientList input[type=checkbox]:checked')].map((c) => c.value);
+  const extra = $('#waExtraNumbers').value.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+  const recipients = [...new Set([...checked, ...extra])];
+  if (!recipients.length) return toast('Select or enter at least one WhatsApp number');
+  const btn = $('#btnWaSend');
+  btn.disabled = true;
+  $('#waSendStatus').textContent = 'Sending PDF…';
+  $('#waSendResults').innerHTML = '';
+  try {
+    const payload = {
+      reportType, reportId, recipients, message,
+      saveRecipients: $('#waSaveNumbers')?.checked || false,
+    };
+    if (reportType === 'activity' && waState.activityRange) {
+      payload.from = waState.activityRange.from;
+      payload.to = waState.activityRange.to;
+      payload.label = waState.activityRange.label;
+    }
+    const result = await api('POST', '/api/whatsapp/send', payload);
+    const ok = result.results.filter((r) => r.status === 'sent').length;
+    const fail = result.results.length - ok;
+    $('#waSendStatus').textContent = `Sent to ${ok}${fail ? ` · failed ${fail}` : ''}`;
+    $('#waSendResults').innerHTML = result.results.map((r) => `
+      <div class="wa-result ${r.status === 'sent' ? 'ok' : 'fail'}">
+        <strong>${esc(r.phone)}</strong> ${r.status === 'sent' ? '✓ accepted by WhatsApp' : `✕ ${esc(r.error || 'failed')}`}
+      </div>`).join('');
+    toast(fail ? `Sent ${ok}, failed ${fail}` : 'Report sent via WhatsApp');
+    $('#waExtraNumbers').value = '';
+    waLoadHistory();
+    waLoadRecipients();
+  } catch (ex) {
+    $('#waSendStatus').textContent = '';
+    $('#waSendResults').innerHTML = `<div class="wa-result fail">${esc(ex.message)}</div>`;
+    toast(ex.message || 'Send failed');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ============================================================
+   Reusable "Share on WhatsApp" (official wa.me click-to-chat)
+   One component used by every report page/view/list.
+   ============================================================ */
+
+let waShareCtx = null;
+
+// Same rules as backend normalizeWaNumber.
+function normalizeWaNumber(input) {
+  const raw = String(input || '').trim();
+  let d = raw.replace(/\D/g, '');
+  if (!d) return raw ? { ok: false, error: 'Enter digits or leave the number blank' } : { ok: true, digits: '' };
+  if (d.startsWith('0')) {
+    if (d.length !== 10) return { ok: false, error: 'Use 10 digits, e.g. 0712 345 678' };
+    d = `255${d.slice(1)}`;
+  }
+  if (d.startsWith('255')) {
+    if (!/^255[67]\d{8}$/.test(d)) return { ok: false, error: 'Invalid Tanzania number, e.g. +255 712 345 678' };
+  } else if (d.length < 10 || d.length > 15) {
+    return { ok: false, error: 'Invalid number — include the country code' };
+  }
+  return { ok: true, digits: d };
+}
+
+function buildWaShareText({ title, date, reference, summary, url }) {
+  const lines = [`*${title || 'NOC Report'}*`];
+  if (date) lines.push(`Date: ${date}`);
+  if (reference) lines.push(`Ref: ${reference}`);
+  if (summary) lines.push('', summary);
+  lines.push('', `View full report: ${url}`, '', 'NOC Desk · Globotech');
+  return lines.join('\n');
+}
+
+function openWaShare(ctx) {
+  waShareCtx = ctx || {};
+  const ref = $('#waShareRef');
+  if (ref) {
+    ref.innerHTML = `<strong>${esc(ctx.title || 'Report')}</strong>`
+      + `${ctx.reference ? ` · <span class="mono">${esc(ctx.reference)}</span>` : ''}`
+      + `${ctx.date ? ` · ${esc(ctx.date)}` : ''}`;
+  }
+  const num = ctx.savedNumber || ctx.number || '';
+  const input = $('#waShareNumber');
+  if (input) { input.value = num; input.classList.remove('invalid'); }
+  const err = $('#waShareError'); if (err) err.textContent = '';
+  const fb = $('#waShareFallback'); if (fb) { fb.classList.add('hidden'); fb.removeAttribute('href'); }
+  const msg = $('#waShareMessage');
+  if (msg) msg.value = buildWaShareText({
+    title: ctx.title,
+    date: ctx.date,
+    reference: ctx.reference,
+    summary: 'Report details will be added to the message after the secure link is created.',
+    url: 'Secure report link will be generated…',
+  });
+  openModal('modalWaShare');
+  setTimeout(() => input?.focus(), 80);
+}
+
+async function confirmWaShare() {
+  const ctx = waShareCtx;
+  if (!ctx) return;
+  const input = $('#waShareNumber');
+  const err = $('#waShareError');
+  const n = normalizeWaNumber(input?.value);
+  if (!n.ok) {
+    if (err) err.textContent = n.error;
+    input?.classList.add('invalid');
+    input?.focus();
+    return;
+  }
+  input?.classList.remove('invalid');
+  if (err) err.textContent = '';
+
+  const btn = $('#btnWaShareConfirm');
+  btn.disabled = true;
+  // Open the tab from within the click gesture so popup blockers allow it.
+  let win = null;
+  try { win = window.open('about:blank', '_blank'); } catch (_) { win = null; }
+
+  try {
+    let share = ctx.share || null;
+    if (share) {
+      if (n.digits) {
+        await api('PUT', `/api/report-shares/${encodeURIComponent(share.token)}/recipient`, {
+          whatsappNumber: n.digits,
+        });
+        share = { ...share, whatsappNumber: n.digits };
+      }
+    } else {
+      const payload = { reportType: ctx.reportType, whatsappNumber: n.digits };
+      if (ctx.reportId) payload.reportId = ctx.reportId;
+      if (ctx.reportType === 'activity') {
+        payload.from = ctx.from || reportRange?.from;
+        payload.to = ctx.to || reportRange?.to;
+        payload.label = ctx.label || reportRange?.label;
+      }
+      share = await api('POST', '/api/report-shares', payload);
+    }
+    const text = buildWaShareText({
+      title: share.title || ctx.title,
+      date: share.date || ctx.date,
+      reference: share.reference || ctx.reference,
+      summary: share.messageSummary,
+      url: share.url,
+    });
+    const waUrl = `https://wa.me/${n.digits ? `${n.digits}?` : '?'}text=${encodeURIComponent(text)}`;
+    const msg = $('#waShareMessage'); if (msg) msg.value = text;
+    const fb = $('#waShareFallback');
+    if (fb) { fb.href = waUrl; fb.classList.remove('hidden'); }
+    if (win) {
+      win.location.href = waUrl;
+      btn.textContent = 'Opened in WhatsApp';
+      if (err) err.textContent = n.digits
+        ? 'Opened in WhatsApp. Tap Send there to share the report.'
+        : 'Choose a contact in WhatsApp, then tap Send to share the report.';
+      toast('Opened in WhatsApp');
+    } else {
+      btn.textContent = 'Open WhatsApp';
+      if (err) err.textContent = n.digits
+        ? 'The message is ready. Tap Open WhatsApp to continue.'
+        : 'Choose a contact in WhatsApp after it opens, then tap Send.';
+    }
+    if (n.digits) ctx.savedNumber = n.digits;
+    ctx.share = share;
+    if (ctx.reportType === 'activity') {
+      activityReportShare = share;
+      if (n.digits) $('#reportWaNumber').value = n.digits;
+    }
+  } catch (ex) {
+    if (win) { try { win.close(); } catch (_) {} }
+    if (err) err.textContent = ex.message || 'Could not create the report link';
+    toast(ex.message || 'Could not create the report link');
   } finally {
     btn.disabled = false;
   }
@@ -4472,7 +5528,9 @@ function initEvents() {
   $$('.js-open-report').forEach((btn) => btn.addEventListener('click', openReportModal));
   $('#btnGenerateReport').addEventListener('click', generateActivityReport);
   $('#btnPrintReport').addEventListener('click', printActivityReport);
-  $('#btnSendReportEmail').addEventListener('click', sendActivityReportEmail);
+  $('#btnActivityShareView')?.addEventListener('click', openActivityWaShare);
+  $('#btnSendReportAll')?.addEventListener('click', sendActivityReportAll);
+  $('#btnReportWaShare')?.addEventListener('click', openActivityWaShare);
   $('#reportShift').addEventListener('change', applyReportShiftPreset);
   $('#reportDate').addEventListener('change', updateReportShiftHint);
   ['#reportStart', '#reportEnd'].forEach((selector) => {
@@ -4480,6 +5538,200 @@ function initEvents() {
       $('#reportShift').value = 'custom';
       updateReportShiftHint();
     });
+  });
+
+  // Technician hourly inspection checklist
+  $('#btnOpenInspection')?.addEventListener('click', openInspectionModal);
+  $('#btnInspStart')?.addEventListener('click', startInspection);
+  $('#btnInspHistory')?.addEventListener('click', openInspHistory);
+  $('#btnInspSave')?.addEventListener('click', () => saveInspHour(false));
+  $('#btnInspSaveNext')?.addEventListener('click', () => saveInspHour(true));
+  $('#btnInspGenerate')?.addEventListener('click', generateInspection);
+  $('#btnInspShare')?.addEventListener('click', () => {
+    const report = inspState.report;
+    if (!report) return toast('Open a saved inspection report first');
+    openWaShare({
+      reportType: 'inspection',
+      reportId: report.id,
+      title: 'Hourly Data Centre Inspection Checklist',
+      reference: `INS-${report.inspectionDate}-${report.shift}`,
+      date: report.inspectionDate,
+      savedNumber: report.whatsappNumber || $('#inspWhatsappNumber').value.trim(),
+    });
+  });
+  $('#inspHours')?.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-insp-hour]');
+    if (chip) selectInspHour(Number(chip.dataset.inspHour));
+  });
+  $('#inspActivities')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-insp-choice]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const val = btn.dataset.inspChoice;
+    const idx = inspState.currentHour;
+    inspState.draft[idx] = inspState.draft[idx] || {};
+    const prev = inspState.draft[idx][act] || {};
+    inspState.draft[idx][act] = { s: val, r: prev.r || '' };
+    renderInspActivities();
+    renderInspHours();
+  });
+  $('#inspActivities')?.addEventListener('input', (e) => {
+    const input = e.target.closest('[data-insp-remark]');
+    if (!input) return;
+    const act = input.dataset.inspRemark;
+    const idx = inspState.currentHour;
+    inspState.draft[idx] = inspState.draft[idx] || {};
+    const current = inspState.draft[idx][act] || { s: 'notok', r: '' };
+    inspState.draft[idx][act] = { ...current, s: current.s === 'ok' ? 'notok' : current.s, r: input.value };
+  });
+  $('#inspHistoryRows')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-insp-resume]');
+    if (btn) resumeInspection(btn.dataset.inspResume);
+  });
+  $('#inspSiteName')?.addEventListener('change', () => {
+    const match = (S.dcs || []).find((d) => d.name.toLowerCase() === $('#inspSiteName').value.trim().toLowerCase());
+    if (match?.code && !$('#inspSiteCode').value.trim()) $('#inspSiteCode').value = match.code;
+  });
+
+  // Technician Daily Shift Report
+  $('#btnOpenDailyShift')?.addEventListener('click', openDailyShift);
+  $('#btnDsDraft')?.addEventListener('click', () => saveDailyShift(false));
+  $('#btnDsSubmit')?.addEventListener('click', () => saveDailyShift(true));
+  $('#btnDsShareCurrent')?.addEventListener('click', () => {
+    if (!dsState.reportId) return toast('Save the report before sharing it');
+    openWaShare({
+      reportType: 'daily_shift',
+      reportId: dsState.reportId,
+      title: 'Daily Shift Report',
+      reference: `DSR-${dsState.reportDate}-${dsState.shift}`,
+      date: dsState.reportDate,
+      savedNumber: $('#dsShareNumber').value.trim() || dsState.whatsappNumber,
+    });
+  });
+  $('#btnDsHistory')?.addEventListener('click', openDsHistory);
+  $('#btnDsHistFilter')?.addEventListener('click', loadDsHistory);
+  $('#btnDsHistClear')?.addEventListener('click', () => { $('#dsHistDate').value = ''; $('#dsHistShift').value = ''; loadDsHistory(); });
+  $('#dsHistoryRows')?.addEventListener('click', (e) => {
+    const resume = e.target.closest('[data-ds-resume]');
+    const view = e.target.closest('[data-ds-view]');
+    if (resume) resumeDailyShift(resume.dataset.dsResume);
+    else if (view) viewDsReport(view.dataset.dsView);
+  });
+
+  // WhatsApp report delivery
+  $('#btnOpenWhatsApp')?.addEventListener('click', () => openWhatsApp());
+  $('#btnWaSend')?.addEventListener('click', waSend);
+  $('#btnWaShareSelected')?.addEventListener('click', () => {
+    const reportType = $('#waReportType').value;
+    const reportId = $('#waReportId').value;
+    if (reportType === 'activity') {
+      const range = waState.activityRange || reportRange;
+      if (!range) return toast('Generate an activity report first');
+      return openWaShare({
+        reportType, from: range.from, to: range.to, label: range.label,
+        activity: reportData,
+        title: 'NOC Shift Activity Report', date: range.label,
+        reference: activityReportShare?.reference || '',
+        savedNumber: activityReportShare?.whatsappNumber || '',
+        share: activityReportShare,
+      });
+    }
+    const selected = reportId === 'latest'
+      ? waState.reportItems[0]
+      : waState.reportItems.find((item) => item.id === reportId);
+    if (!selected) return toast('Choose a saved report first');
+    openWaShare({
+      reportType,
+      reportId: selected.id,
+      title: reportType === 'daily_shift' ? 'Daily Shift Report' : 'Hourly Data Centre Inspection Checklist',
+      reference: reportType === 'daily_shift'
+        ? `DSR-${selected.reportDate}-${selected.shift}`
+        : `INS-${selected.inspectionDate}-${selected.shift}`,
+      date: selected.reportDate || selected.inspectionDate,
+      savedNumber: selected.whatsappNumber || '',
+    });
+  });
+  $('#btnWaRefresh')?.addEventListener('click', waLoadHistory);
+  $('#btnWaAddRcp')?.addEventListener('click', waAddRecipient);
+  $('#waReportType')?.addEventListener('change', waLoadReports);
+  $('#waReportId')?.addEventListener('change', () => {
+    const button = $('#btnWaShareSelected');
+    if (button) button.disabled = !$('#waReportId').value;
+  });
+  $('#waRecipientList')?.addEventListener('click', (e) => {
+    const del = e.target.closest('[data-wa-del]');
+    if (!del) return;
+    e.preventDefault();
+    e.stopPropagation();
+    api('DELETE', `/api/whatsapp/recipients/${del.dataset.waDel}`)
+      .then(() => { toast('Recipient removed'); waLoadRecipients(); })
+      .catch((ex) => toast(ex.message));
+  });
+  $('#dsViewWhatsApp')?.addEventListener('click', async () => {
+    const id = $('#dsViewPdf')?.getAttribute('href')?.split('/').pop();
+    if (!id) return;
+    try {
+      const { report } = await api('GET', `/api/daily-shift-reports/${id}`);
+      closeModal('modalDsView');
+      openWaShare({
+        reportType: 'daily_shift', reportId: id,
+        title: 'Daily Shift Report', date: report.reportDate,
+        reference: `DSR-${report.reportDate}-${report.shift}`,
+        savedNumber: report.whatsappNumber,
+      });
+    } catch (e) { toast(e.message); }
+  });
+
+  // Reusable WhatsApp share confirm + entry points on list rows / SLA / inspection
+  $('#btnWaShareConfirm')?.addEventListener('click', confirmWaShare);
+  document.addEventListener('click', async (e) => {
+    const dsBtn = e.target.closest('[data-ds-wa]');
+    if (dsBtn) {
+      const id = dsBtn.dataset.dsWa;
+      try {
+        const { report } = await api('GET', `/api/daily-shift-reports/${id}`);
+        openWaShare({ reportType: 'daily_shift', reportId: id, title: 'Daily Shift Report', date: report.reportDate, reference: `DSR-${report.reportDate}-${report.shift}`, savedNumber: report.whatsappNumber });
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const inspBtn = e.target.closest('[data-insp-wa]');
+    if (inspBtn) {
+      const id = inspBtn.dataset.inspWa;
+      try {
+        const { report } = await api('GET', `/api/inspections/${id}`);
+        openWaShare({ reportType: 'inspection', reportId: id, title: 'Hourly Inspection Checklist', date: report.inspectionDate, reference: `INS-${report.inspectionDate}-${report.shift}`, savedNumber: report.whatsappNumber });
+      } catch (err) { toast(err.message); }
+      return;
+    }
+  });
+  $('#btnSlaWa')?.addEventListener('click', async () => {
+    try {
+      const data = await api('GET', '/api/sla-performance');
+      const today = new Date().toISOString().slice(0, 10);
+      openWaShare({ reportType: 'sla', sla: data, title: 'SLA Performance Report', date: today, reference: `SLA-${today}` });
+    } catch (err) { toast(err.message); }
+  });
+  $('#dsForm')?.addEventListener('input', (e) => {
+    const input = e.target.closest('[data-ds-key]');
+    if (!input) return;
+    dsState.data[input.dataset.dsKey] = input.value;
+  });
+  $('#dsForm')?.addEventListener('change', (e) => {
+    const input = e.target.closest('[data-ds-key]');
+    if (!input) return;
+    dsState.data[input.dataset.dsKey] = input.value;
+    const field = input.closest('.ds-field, .ds-unit-cell');
+    if (field && input.tagName === 'SELECT') {
+      const opt = input.selectedOptions?.[0];
+      const tone = opt?.dataset?.tone || '';
+      field.classList.remove('ds-tone-ok', 'ds-tone-warn', 'ds-tone-bad');
+      if (tone) field.classList.add(`ds-tone-${tone}`);
+      const unit = input.closest('.ds-unit');
+      if (unit) {
+        const bad = unit.querySelector('.ds-unit-cell.ds-tone-bad');
+        unit.classList.toggle('ds-unit-bad', Boolean(bad));
+      }
+    }
   });
   $('#btnImport')?.addEventListener('click', openLegacyImport);
   $('#btnLegacyConfirm').addEventListener('click', confirmLegacyImport);

@@ -9,13 +9,15 @@ function systemTheme() {
 }
 
 try {
-  const savedTheme = localStorage.getItem('noc-desk-theme');
+  const savedTheme = localStorage.getItem('noc-desk-theme-mode');
   if (savedTheme === 'light' || savedTheme === 'dark') {
     document.documentElement.dataset.theme = savedTheme;
     document.documentElement.dataset.themePreference = 'user';
   } else {
     document.documentElement.dataset.themePreference = 'system';
     document.documentElement.dataset.theme = systemTheme();
+    localStorage.removeItem('noc-desk-theme');
+    localStorage.setItem('noc-desk-theme-mode', 'system');
   }
 } catch (_) {
   document.documentElement.dataset.themePreference = 'system';
